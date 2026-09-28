@@ -218,69 +218,10 @@ fn process_jar(bytes: &[u8], output: &Option<PathBuf>, input: &Path, classpath: 
     }
 
     let mut rendered: Vec<(String, String)> = Vec::new();
-    let mut merged: std::collections::HashSet<String> = std::collections::HashSet::new();
     for entry in &entries {
         let source_text = if let Some(source) = class_sources.get(&entry.name.replace(".class", ""))
         {
-            if let Some(class) = &entry.class {
-                let mut result = source.clone();
-                let outer_internal = entry.name.replace(".class", "");
-                for ic in &class.inner_classes {
-                    let full_internal = get_inner_class_full_name(class, ic.inner_class_index);
-                    let simple_name = get_inner_class_name(class, ic.inner_name_index);
-
-                    if let Some(simple) = &simple_name {
-                        let full_name = if let Some(ref full) = full_internal {
-                            full.clone()
-                        } else {
-                            format!("{}${}", outer_internal, simple)
-                        };
-
-                        if let Some(inner_source) = class_sources.get(&full_name)
-                            && let Some(body_start) = inner_source.find('{')
-                            && let Some(body_end) = inner_source[body_start..].rfind('}')
-                        {
-                            let body = inner_source[body_start + 1..body_start + body_end].trim();
-                            for kind in &["class", "enum", "interface"] {
-                                let stub = format!("{} {} {{}}", kind, simple);
-                                if result.contains(&stub) {
-                                    let indented_body = body
-                                        .lines()
-                                        .map(|l| {
-                                            if l.is_empty() {
-                                                l.to_string()
-                                            } else {
-                                                format!("    {l}")
-                                            }
-                                        })
-                                        .collect::<Vec<_>>()
-                                        .join("\n");
-                                    result = result.replace(
-                                        &stub,
-                                        &format!(
-                                            "{} {} {{\n{}\n    }}",
-                                            kind, simple, indented_body
-                                        ),
-                                    );
-                                    merged.insert(full_name);
-                                    break;
-                                }
-                            }
-                            for line in inner_source.lines() {
-                                if line.starts_with("import ")
-                                    && !result.contains(line)
-                                    && let Some(pos) = result.find("\n\n")
-                                {
-                                    result.insert_str(pos + 1, &format!("{}\n", line));
-                                }
-                            }
-                        }
-                    }
-                }
-                result
-            } else {
-                source.clone()
-            }
+            source.clone()
         } else if let Some(class) = &entry.class {
             let inferred_name = class
                 .constant_pool
@@ -304,12 +245,84 @@ fn process_jar(bytes: &[u8], output: &Option<PathBuf>, input: &Path, classpath: 
             "// class: unrecoverable".to_string()
         };
 
-        let class_key = entry.name.replace(".class", "");
-        if merged.contains(&class_key) {
-            continue;
+        fn java_file_path(jvm_class_name: &str) -> String {
+            let mut result = String::with_capacity(jvm_class_name.len());
+            let mut chars = jvm_class_name.chars().peekable();
+            while let Some(c) = chars.next() {
+                if c == '$' {
+                    if let Some(&next) = chars.peek() {
+                        if next.is_ascii_alphabetic() || next == '_' {
+                            result.push('/');
+                        } else {
+                            result.push('$');
+                        }
+                    } else {
+                        result.push('$');
+                    }
+                } else {
+                    result.push(c);
+                }
+            }
+            result
         }
-        let java_path = entry.name.replace(".class", ".java");
-        rendered.push((java_path, source_text));
+
+        fn fix_nested_class_source(jvm_class_name: &str, source: &str) -> String {
+            let has_named_nested = jvm_class_name
+                .chars()
+                .collect::<Vec<_>>()
+                .windows(2)
+                .any(|w| w[0] == '$' && (w[1].is_ascii_alphabetic() || w[1] == '_'));
+            if !has_named_nested {
+                return source.to_string();
+            }
+
+            let parts: Vec<&str> = jvm_class_name.split('$').collect();
+            if parts.len() < 2 {
+                return source.to_string();
+            }
+            let outer_chain = parts[..parts.len() - 1].join(".");
+            let outer_dotted = outer_chain.replace('/', ".");
+            let simple_name = parts.last().unwrap_or(&"");
+
+            let mut result = source.to_string();
+
+            if let Some(pkg_start) = result.find("package ") {
+                let line_end = result[pkg_start..]
+                    .find('\n')
+                    .map(|i| pkg_start + i)
+                    .unwrap_or(result.len());
+                let pkg_line = &result[pkg_start..line_end];
+                if let Some(semi) = pkg_line.find(';') {
+                    let current_pkg = pkg_line["package ".len()..semi].trim();
+                    let outer_simple = outer_chain.split('/').next_back().unwrap_or("");
+                    if !current_pkg.is_empty() && !outer_simple.is_empty() {
+                        let new_pkg = format!(
+                            "{}package {}.{};{}",
+                            &result[..pkg_start],
+                            current_pkg,
+                            outer_simple,
+                            &result[line_end..]
+                        );
+                        result = new_pkg;
+                    }
+                }
+            }
+
+            for kind in &["class", "interface", "enum", "@interface"] {
+                let pattern = format!("{} {}.{}", kind, outer_dotted, simple_name);
+                let replacement = format!("{} {}", kind, simple_name);
+                if result.contains(&pattern) {
+                    result = result.replace(&pattern, &replacement);
+                    break;
+                }
+            }
+
+            result
+        }
+
+        let java_path = java_file_path(&entry.name.replace(".class", ".java"));
+        let fixed_source = fix_nested_class_source(&entry.name.replace(".class", ""), &source_text);
+        rendered.push((java_path, fixed_source));
     }
 
     match output {
@@ -764,6 +777,7 @@ fn replace_type_token(line: &str, old: &str, new: &str) -> String {
     out
 }
 
+#[allow(dead_code)]
 fn get_inner_class_full_name(class: &vinylite_core::ClassFile, class_index: u16) -> Option<String> {
     use vinylite_core::classfile::ConstantPoolEntry;
     use vinylite_core::recovery::Recoverable;
@@ -778,6 +792,7 @@ fn get_inner_class_full_name(class: &vinylite_core::ClassFile, class_index: u16)
     }
 }
 
+#[allow(dead_code)]
 fn get_inner_class_name(class: &vinylite_core::ClassFile, name_index: u16) -> Option<String> {
     use vinylite_core::classfile::ConstantPoolEntry;
     use vinylite_core::recovery::Recoverable;
