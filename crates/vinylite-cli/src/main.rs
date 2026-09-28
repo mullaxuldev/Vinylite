@@ -237,17 +237,13 @@ fn process_jar(bytes: &[u8], output: &Option<PathBuf>, input: &Path, classpath: 
 
                         if let Some(inner_source) = class_sources.get(&full_name)
                             && let Some(body_start) = inner_source.find('{')
-                            && let Some(body_end) = inner_source[body_start..].rfind('}')
                         {
-                            // Extract body between the outermost braces of the inner class
-                            let body = inner_source[body_start + 1..body_start + body_end].trim();
+                            let body = inner_source[body_start..].trim_end_matches('}').trim();
                             for kind in &["class", "enum", "interface"] {
                                 let stub = format!("{} {} {{}}", kind, simple);
                                 if result.contains(&stub) {
-                                    result = result.replace(
-                                        &stub,
-                                        &format!("{} {} {{ {} }}", kind, simple, body),
-                                    );
+                                    result = result
+                                        .replace(&stub, &format!("{} {} {}", kind, simple, body));
                                     break;
                                 }
                             }

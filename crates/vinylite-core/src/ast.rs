@@ -214,8 +214,6 @@ pub struct ClassDecl {
     pub enum_constants: Vec<String>,
     /// Short-rendered annotations, e.g. `Deprecated`, `FunctionalInterface`.
     pub annotations: Vec<String>,
-    /// Inner class stubs for merging: (kind, simple_name) e.g. ("class", "Inner")
-    pub inner_class_stubs: Vec<(String, String)>,
 }
 
 impl ClassDecl {
@@ -346,18 +344,6 @@ impl ClassDecl {
             rendered_field_count += 1;
         }
         if rendered_field_count > 0 {
-            body.push('\n');
-        }
-
-        // Render inner class stubs (for merging separate inner class files)
-        for (kind, name) in &self.inner_class_stubs {
-            body.push_str("    ");
-            body.push_str(kind);
-            body.push(' ');
-            body.push_str(name);
-            body.push_str(" {}\n");
-        }
-        if !self.inner_class_stubs.is_empty() {
             body.push('\n');
         }
 
@@ -1242,7 +1228,6 @@ mod tests {
             is_annotation: false,
             enum_constants: vec![],
             annotations: vec![],
-            inner_class_stubs: vec![],
         };
         let rendered = class.render();
         let first = rendered.lines().next().unwrap_or_default();
@@ -1283,7 +1268,6 @@ mod tests {
             is_annotation: false,
             enum_constants: vec![],
             annotations: vec![],
-            inner_class_stubs: vec![],
         }
         .render()
     }
@@ -1375,7 +1359,6 @@ mod tests {
             is_annotation: false,
             enum_constants: vec![],
             annotations: vec![],
-            inner_class_stubs: vec![],
         };
 
         let rendered = class.render();
@@ -1410,7 +1393,6 @@ mod tests {
             is_annotation: false,
             enum_constants: vec![],
             annotations: vec![],
-            inner_class_stubs: vec![],
         };
 
         let rendered = class.render();
@@ -1468,7 +1450,6 @@ mod tests {
             is_annotation: false,
             enum_constants: vec![],
             annotations: vec![],
-            inner_class_stubs: vec![],
         };
         let rendered = class.render();
         assert!(rendered.contains("switch (mode) {"));

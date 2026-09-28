@@ -457,30 +457,6 @@ pub fn build_class_decl_with_classpath(
     // Re-collect referenced classes for imports now that fields/methods/classes are fully populated
     let imports = collect_imports(class, &class_name);
 
-    // Extract inner class stubs for merging: each inner class gets a stub like `class Inner {}`
-    // in the outer class body. The CLI will replace these with full bodies from separate files.
-    // Only include inner classes where outer_class_index matches this class (direct members).
-    let this_class_idx = class.this_class;
-    let inner_class_stubs: Vec<(String, String)> = class
-        .inner_classes
-        .iter()
-        .filter(|ic| ic.outer_class_index == this_class_idx)
-        .filter_map(|ic| {
-            let simple = get_utf8_from_pool(&class.constant_pool, ic.inner_name_index)?;
-            let access = ic.inner_class_access_flags;
-            let kind = if access & 0x2000 != 0 {
-                "@interface"
-            } else if access & 0x0200 != 0 {
-                "interface"
-            } else if access & 0x4000 != 0 {
-                "enum"
-            } else {
-                "class"
-            };
-            Some((kind.to_string(), simple))
-        })
-        .collect();
-
     ClassDecl {
         name: simple_name,
         package,
@@ -496,7 +472,6 @@ pub fn build_class_decl_with_classpath(
         is_annotation,
         enum_constants,
         annotations: rendered_member_annotations(&class.annotations, class.deprecated),
-        inner_class_stubs,
     }
 }
 
