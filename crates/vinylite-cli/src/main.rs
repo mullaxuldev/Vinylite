@@ -218,6 +218,7 @@ fn process_jar(bytes: &[u8], output: &Option<PathBuf>, input: &Path, classpath: 
     }
 
     let mut rendered: Vec<(String, String)> = Vec::new();
+    let mut merged: std::collections::HashSet<String> = std::collections::HashSet::new();
     for entry in &entries {
         let source_text = if let Some(source) = class_sources.get(&entry.name.replace(".class", ""))
         {
@@ -237,14 +238,40 @@ fn process_jar(bytes: &[u8], output: &Option<PathBuf>, input: &Path, classpath: 
 
                         if let Some(inner_source) = class_sources.get(&full_name)
                             && let Some(body_start) = inner_source.find('{')
+                            && let Some(body_end) = inner_source[body_start..].rfind('}')
                         {
-                            let body = inner_source[body_start..].trim_end_matches('}').trim();
+                            let body = inner_source[body_start + 1..body_start + body_end].trim();
                             for kind in &["class", "enum", "interface"] {
                                 let stub = format!("{} {} {{}}", kind, simple);
                                 if result.contains(&stub) {
-                                    result = result
-                                        .replace(&stub, &format!("{} {} {}", kind, simple, body));
+                                    let indented_body = body
+                                        .lines()
+                                        .map(|l| {
+                                            if l.is_empty() {
+                                                l.to_string()
+                                            } else {
+                                                format!("    {l}")
+                                            }
+                                        })
+                                        .collect::<Vec<_>>()
+                                        .join("\n");
+                                    result = result.replace(
+                                        &stub,
+                                        &format!(
+                                            "{} {} {{\n{}\n    }}",
+                                            kind, simple, indented_body
+                                        ),
+                                    );
+                                    merged.insert(full_name);
                                     break;
+                                }
+                            }
+                            for line in inner_source.lines() {
+                                if line.starts_with("import ")
+                                    && !result.contains(line)
+                                    && let Some(pos) = result.find("\n\n")
+                                {
+                                    result.insert_str(pos + 1, &format!("{}\n", line));
                                 }
                             }
                         }
@@ -277,6 +304,10 @@ fn process_jar(bytes: &[u8], output: &Option<PathBuf>, input: &Path, classpath: 
             "// class: unrecoverable".to_string()
         };
 
+        let class_key = entry.name.replace(".class", "");
+        if merged.contains(&class_key) {
+            continue;
+        }
         let java_path = entry.name.replace(".class", ".java");
         rendered.push((java_path, source_text));
     }
