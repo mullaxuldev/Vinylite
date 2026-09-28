@@ -352,7 +352,7 @@ impl ClassDecl {
                 continue;
             }
             body.push('\n');
-            body.push_str(&render_method(method));
+            body.push_str(&render_method(method, self.is_interface));
         }
 
         body.push_str("}\n");
@@ -382,7 +382,7 @@ impl ClassDecl {
     }
 }
 
-fn render_method(method: &MethodDecl) -> String {
+fn render_method(method: &MethodDecl, is_interface: bool) -> String {
     let mut out = String::new();
     let pad = "    ";
 
@@ -463,7 +463,12 @@ fn render_method(method: &MethodDecl) -> String {
             .collect();
         out.push_str(&params.join(", "));
         // Abstract and native methods have no body in valid Java.
-        if is_abstract || is_native {
+        // In interfaces, non-static, non-private methods are implicitly abstract
+        // unless they have a body (default methods).
+        let is_interface_method = is_interface
+            && (method.access_flags & 0x0008 == 0) // not static
+            && (method.access_flags & 0x0002 == 0); // not private
+        if is_abstract || is_native || (is_interface_method && method.statements.is_empty()) {
             out.push_str(");\n");
             return out;
         }
@@ -818,12 +823,48 @@ fn render_statement(stmt: &Statement, indent: usize) -> String {
     out
 }
 
+/// Normalize JVM internal nested-type separator `$` to Java source `.`.
+/// `com.foo.Outer$Inner` → `com.foo.Outer.Inner`
+/// Does NOT normalize `$<digits>` (anonymous classes).
+pub fn normalize_nested(ty: &str) -> String {
+    // Replace $X where X starts with a letter (named nested class),
+    // but not $1, $2, etc. (anonymous classes).
+    let mut result = String::with_capacity(ty.len());
+    let mut chars = ty.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '$' {
+            if let Some(&next) = chars.peek() {
+                if next.is_ascii_digit() {
+                    // Anonymous class: keep $ as-is
+                    result.push('$');
+                } else {
+                    // Named nested class: normalize to .
+                    result.push('.');
+                }
+            } else {
+                result.push('$');
+            }
+        } else {
+            result.push(c);
+        }
+    }
+    result
+}
+
+/// Normalize only the `$` to `.` for type names, without package stripping.
+/// Used for invoke targets, method refs, etc. where receiver must be preserved.
+fn normalize_type_name(ty: &str) -> String {
+    let normalized = normalize_nested(ty);
+    normalized.trim_start_matches('.').to_string()
+}
+
 /// Strip package prefixes from a type name: "moscow.xenon.Xenon" → "Xenon".
 /// Generic-aware: each qualified segment inside `<...>`, after `&`/`, `/`?` etc.
 /// is shortened too, so `java.util.List<java.lang.String>` → `List<String>`
 /// (CFR/Vineflower print generics with short names + imports).
 /// Also decodes raw JVM array descriptors (e.g. `[Field;` → `Field[]`).
 fn short_type(ty: &str) -> String {
+    let ty = normalize_nested(ty);
     let trimmed = ty.trim();
     if trimmed.starts_with('[') {
         let mut dims = 0;
@@ -1034,7 +1075,11 @@ fn render_expression_at(expr: &Expression, indent: usize) -> String {
         }
         Expression::New { class, args } => {
             let rendered_args: Vec<String> = args.iter().map(&re).collect();
-            format!("new {}({})", class, rendered_args.join(", "))
+            format!(
+                "new {}({})",
+                normalize_type_name(class),
+                rendered_args.join(", ")
+            )
         }
         Expression::NewArray { element_type, size } => {
             // Multi-dim element (`float[]` from `[[F`) renders size-first:
@@ -1063,10 +1108,14 @@ fn render_expression_at(expr: &Expression, indent: usize) -> String {
             format!("{}[{}]", re(array), re(index))
         }
         Expression::Cast { target_type, expr } => {
-            format!("({}) {}", target_type, re(expr))
+            format!("({}) {}", normalize_type_name(target_type), re(expr))
         }
         Expression::InstanceOf { expr, target_type } => {
-            format!("({} instanceof {})", re(expr), target_type)
+            format!(
+                "({} instanceof {})",
+                re(expr),
+                normalize_type_name(target_type)
+            )
         }
         Expression::Ternary {
             condition,
@@ -1082,7 +1131,11 @@ fn render_expression_at(expr: &Expression, indent: usize) -> String {
         }
         Expression::Invoke { target, args } => {
             let rendered_args: Vec<String> = args.iter().map(&re).collect();
-            format!("{}({})", target, rendered_args.join(", "))
+            format!(
+                "{}({})",
+                normalize_type_name(target),
+                rendered_args.join(", ")
+            )
         }
         Expression::Lambda { params, body } => {
             let param_strs: Vec<String> = params
@@ -1114,7 +1167,7 @@ fn render_expression_at(expr: &Expression, indent: usize) -> String {
             if class.is_empty() {
                 format!("this::{}", method)
             } else {
-                format!("{}::{}", class, method)
+                format!("{}::{}", normalize_type_name(class), method)
             }
         }
         Expression::Unknown(text) => text.clone(),

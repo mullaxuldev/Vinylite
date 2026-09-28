@@ -13,7 +13,9 @@ pub mod lowering;
 pub mod recovery;
 pub mod zipmini;
 
-pub use ast::{BinaryOp, ClassDecl, Expression, MethodDecl, Statement, SwitchArm};
+pub use ast::{
+    BinaryOp, ClassDecl, Expression, MethodDecl, Statement, SwitchArm, normalize_nested,
+};
 pub use classfile::{
     BootstrapMethodInfo, ClassFile, ClassFileParser, ConstantPoolEntry, StackMapFrame,
     VerificationType,
@@ -183,13 +185,20 @@ pub fn build_class_decl_with_classpath(
     let class_name = get_class_name(class).unwrap_or_else(|| "Unknown".to_string());
     let dot_name = internal_name_to_dot(&class_name);
 
-    // Extract package and simple name
-    let (package, simple_name) = match dot_name.rfind('.') {
+    // Extract package from non-normalized name (using / as separator)
+    let (package, _) = match dot_name.rfind('.') {
         Some(pos) => (
             Some(dot_name[..pos].to_string()),
             dot_name[pos + 1..].to_string(),
         ),
-        None => (None, dot_name),
+        None => (None, dot_name.clone()),
+    };
+
+    // Extract simple name from normalized name (converting $Inner to .Inner)
+    let dot_name_normalized = normalize_nested(&dot_name);
+    let simple_name = match dot_name_normalized.rfind('.') {
+        Some(pos) => dot_name_normalized[pos + 1..].to_string(),
+        None => dot_name_normalized,
     };
 
     // Resolve super class and interfaces using generic Signature when available
@@ -408,7 +417,10 @@ pub fn build_class_decl_with_classpath(
         .filter(|m| !m.name.starts_with("lambda$") && m.access_flags & HIDDEN_METHOD_FLAGS == 0)
         .collect();
 
-    // Detect enum: class extends java.lang.Enum (possibly with type args)
+    // Detect enum: direct subclass of java.lang.Enum (possibly with type args).
+    // NOTE: anonymous enum-constant subclasses (e.g. `Foo$1`) must NOT count
+    // as enums even if they carry ACC_ENUM — their superclass is the enum
+    // itself, not java.lang.Enum.
     let is_enum = super_name
         .as_ref()
         .map(|s| s.split('<').next().unwrap_or(s) == "java.lang.Enum")
@@ -532,7 +544,7 @@ fn collect_imports(class: &ClassFile, this_class: &str) -> Vec<String> {
         } else {
             s
         };
-        let dot = inner.replace('/', ".");
+        let dot = normalize_nested(&inner.replace('/', "."));
         if dot != this_dot
             && !is_java_lang_implicit(&dot)
             && Some(dot.as_str()) != this_pkg
@@ -549,7 +561,7 @@ fn collect_imports(class: &ClassFile, this_class: &str) -> Vec<String> {
             let end = s.find([';', '<']).unwrap_or(s.len());
             let obj_type = s[..end].trim_start_matches(':');
             s = &s[end..];
-            let dot = obj_type.replace('/', ".");
+            let dot = normalize_nested(&obj_type.replace('/', "."));
             if dot != this_dot
                 && !is_java_lang_implicit(&dot)
                 && Some(dot.as_str()) != this_pkg
@@ -637,7 +649,8 @@ fn collect_imports(class: &ClassFile, this_class: &str) -> Vec<String> {
         annotation_types.extend(annotation.referenced_types());
     }
     for dotted in annotation_types {
-        let outer = dotted.split('$').next().unwrap_or(&dotted).to_string();
+        let dotted = normalize_nested(&dotted);
+        let outer = dotted.split('.').next().unwrap_or(&dotted).to_string();
         if outer != this_dot
             && !is_java_lang_implicit(&outer)
             && Some(outer.as_str()) != this_pkg
