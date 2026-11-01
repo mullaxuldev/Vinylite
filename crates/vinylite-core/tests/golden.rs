@@ -65,6 +65,32 @@ fn try_patterns_render_structurally() {
 }
 
 #[test]
+fn generic_class_declaration_renders_type_parameters() {
+    // Generic contract: the class-level Signature attribute must surface
+    // as real type parameters (this was the dominant gson javac-error
+    // cause before it was fixed), together with a generic super and a
+    // generic `implements` list. Method-level type params render too.
+    let bytes = fixture("GenericShapes.class");
+    let source = decompile_class(&bytes);
+    for anchor in [
+        "class GenericShapes<T extends",
+        "Comparable<T>",
+        ", R>",
+        "extends ArrayList<T>",
+        "implements",
+        "List<T>",
+        "<U> U fold(",
+        "List<R> getRest()",
+        "private List<R> rest",
+    ] {
+        assert!(
+            source.contains(anchor),
+            "generic anchor missing: {anchor}\n--- source ---\n{source}"
+        );
+    }
+}
+
+#[test]
 fn truncated_classfile_still_renders_recovery_stub() {
     // Recovery-first contract: garbage input must not panic or hang.
     let bytes = fixture("SimpleTest.class");

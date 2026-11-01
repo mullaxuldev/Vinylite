@@ -176,17 +176,56 @@ impl SignatureParser {
             }
         }
 
-        let mut args = Vec::new();
-        if self.peek() == Some(b'<') {
-            self.advance();
-            while self.peek() != Some(b'>') && self.peek().is_some() {
-                if let Some(arg) = self.parse_type() {
-                    args.push(arg);
-                } else {
-                    break;
+        let mut args: Vec<GenericSignature> = Vec::new();
+        // JVMS nested type signatures: `LOuter<TK;V;>.EntrySet;` — only
+        // there do type arguments fold into `name` as display text
+        // (`Outer<K, V>.EntrySet`); plain `LList<T;>;` keeps structured
+        // args for format_generic to render.
+        let mut folded = false;
+        loop {
+            if self.peek() == Some(b'<') {
+                self.advance();
+                let mut rendered: Vec<String> = Vec::new();
+                while self.peek() != Some(b'>') && self.peek().is_some() {
+                    match self.parse_type() {
+                        Some(arg) => {
+                            rendered.push(format_generic(&arg));
+                            if !folded {
+                                args.push(arg);
+                            }
+                        }
+                        None => break,
+                    }
+                }
+                self.expect(b'>');
+                if folded || self.peek() == Some(b'.') {
+                    // Nested shape: fold this argument group into text.
+                    name.push_str(&format!("<{}>", rendered.join(", ")));
+                    if !folded {
+                        args.clear();
+                        folded = true;
+                    }
                 }
             }
-            self.expect(b'>');
+            if self.peek() == Some(b'.') {
+                self.advance();
+                name.push('.');
+                while let Some(b) = self.peek() {
+                    match b {
+                        b';' | b'<' | b'.' => break,
+                        b'/' => {
+                            self.advance();
+                            name.push('.');
+                        }
+                        _ => {
+                            self.advance();
+                            name.push(b as char);
+                        }
+                    }
+                }
+                continue;
+            }
+            break;
         }
 
         self.expect(b';');

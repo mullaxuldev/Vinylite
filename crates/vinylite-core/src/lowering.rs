@@ -3129,7 +3129,14 @@ fn remove_dead_branches(stmts: &mut Vec<Statement>) {
 
 /// True when `expr` can stand bare as a Java `if` condition: comparisons,
 /// boolean logic, boolean-assumed locals/invokes/field reads.
-fn is_boolean_shaped(expr: &Expression) -> bool {
+///
+/// `numeric_locals` names the locals the forward analysis positively typed as
+/// integral; those can never stand bare (`if (p)` over an `int` is invalid
+/// Java) and must be wrapped in an explicit `!= 0`.
+fn is_boolean_shaped(
+    expr: &Expression,
+    numeric_locals: &std::collections::HashSet<String>,
+) -> bool {
     match expr {
         Expression::Binary { op, .. } => matches!(
             op,
@@ -3145,17 +3152,21 @@ fn is_boolean_shaped(expr: &Expression) -> bool {
         Expression::Unary {
             op: UnaryOp::Not,
             operand,
-        } => is_boolean_shaped(operand),
+        } => is_boolean_shaped(operand, numeric_locals),
         Expression::InstanceOf { .. } => true,
-        Expression::Local(_) | Expression::Invoke { .. } | Expression::FieldAccess { .. } => true,
+        Expression::Local(name) => !numeric_locals.contains(name),
+        Expression::Invoke { .. } | Expression::FieldAccess { .. } => true,
         _ => false,
     }
 }
 
 /// Wrap a non-boolean condition into an explicit `!= 0` (or `== 0` when it
 /// is a negation), so the rendered source is valid Java.
-fn ensure_boolean_condition(expr: &mut Expression) {
-    if is_boolean_shaped(expr) {
+fn ensure_boolean_condition(
+    expr: &mut Expression,
+    numeric_locals: &std::collections::HashSet<String>,
+) {
+    if is_boolean_shaped(expr, numeric_locals) {
         return;
     }
     if let Expression::Unary {
@@ -3182,7 +3193,10 @@ fn ensure_boolean_condition(expr: &mut Expression) {
 
 /// Apply `ensure_boolean_condition` to every If/While condition, recursing
 /// into nested bodies.
-fn ensure_boolean_conditions_recursive(stmts: &mut [Statement]) {
+fn ensure_boolean_conditions_recursive(
+    stmts: &mut [Statement],
+    numeric_locals: &std::collections::HashSet<String>,
+) {
     for stmt in stmts.iter_mut() {
         match stmt {
             Statement::If {
@@ -3190,18 +3204,18 @@ fn ensure_boolean_conditions_recursive(stmts: &mut [Statement]) {
                 then_body,
                 else_body,
             } => {
-                ensure_boolean_condition(condition);
-                ensure_boolean_conditions_recursive(then_body);
+                ensure_boolean_condition(condition, numeric_locals);
+                ensure_boolean_conditions_recursive(then_body, numeric_locals);
                 if let Some(eb) = else_body {
-                    ensure_boolean_conditions_recursive(eb);
+                    ensure_boolean_conditions_recursive(eb, numeric_locals);
                 }
             }
             Statement::While { condition, body } => {
-                ensure_boolean_condition(condition);
-                ensure_boolean_conditions_recursive(body);
+                ensure_boolean_condition(condition, numeric_locals);
+                ensure_boolean_conditions_recursive(body, numeric_locals);
             }
             Statement::Synchronized { body, .. } => {
-                ensure_boolean_conditions_recursive(body);
+                ensure_boolean_conditions_recursive(body, numeric_locals);
             }
             Statement::For {
                 init,
@@ -3210,28 +3224,28 @@ fn ensure_boolean_conditions_recursive(stmts: &mut [Statement]) {
                 body,
                 ..
             } => {
-                ensure_boolean_conditions_recursive(init);
-                ensure_boolean_conditions_recursive(update);
+                ensure_boolean_conditions_recursive(init, numeric_locals);
+                ensure_boolean_conditions_recursive(update, numeric_locals);
                 if let Some(cond) = condition {
-                    ensure_boolean_condition(cond);
+                    ensure_boolean_condition(cond, numeric_locals);
                 }
-                ensure_boolean_conditions_recursive(body);
+                ensure_boolean_conditions_recursive(body, numeric_locals);
             }
             Statement::Switch { arms, .. } => {
                 for arm in arms {
-                    ensure_boolean_conditions_recursive(&mut arm.body);
+                    ensure_boolean_conditions_recursive(&mut arm.body, numeric_locals);
                 }
             }
             Statement::ForEach { body, .. } => {
-                ensure_boolean_conditions_recursive(body);
+                ensure_boolean_conditions_recursive(body, numeric_locals);
             }
             Statement::TryCatch {
                 try_body,
                 catch_body,
                 ..
             } => {
-                ensure_boolean_conditions_recursive(try_body);
-                ensure_boolean_conditions_recursive(catch_body);
+                ensure_boolean_conditions_recursive(try_body, numeric_locals);
+                ensure_boolean_conditions_recursive(catch_body, numeric_locals);
             }
             _ => {}
         }
@@ -5133,12 +5147,21 @@ fn is_null_const(expr: &Expression) -> bool {
 }
 
 /// Simplify a boolean condition in place. Returns true if it changed.
-fn simplify_condition(expr: &mut Expression) -> bool {
+///
+/// `numeric_locals` are locals the forward analysis positively identified as
+/// integral (`I`, `J`, `C`, `B`, `S`). For those, `x == 0`/`x != 1` are real
+/// integer comparisons and must NOT be collapsed into `!x`/`x` — doing so
+/// yields `!p` over an `int` (invalid Java) and then poisons the boolean
+/// re-typing heuristic downstream.
+fn simplify_condition(
+    expr: &mut Expression,
+    numeric_locals: &std::collections::HashSet<String>,
+) -> bool {
     // Post-order: simplify children first so `!(1 != 0)` folds bottom-up.
     let mut changed = match expr {
-        Expression::Unary { operand, .. } => simplify_condition(operand),
+        Expression::Unary { operand, .. } => simplify_condition(operand, numeric_locals),
         Expression::Binary { left, right, .. } => {
-            simplify_condition(left) | simplify_condition(right)
+            simplify_condition(left, numeric_locals) | simplify_condition(right, numeric_locals)
         }
         _ => false,
     };
@@ -5223,7 +5246,15 @@ fn simplify_condition(expr: &mut Expression) -> bool {
                     return false;
                 };
                 // Don't rewrite genuine integer arithmetic like `(a - b) != 0`.
-                if matches!(other.as_ref(), Expression::Binary { .. }) {
+                if matches!(other.as_ref(), Expression::Binary { .. })
+                    // A local the forward analysis typed as integral: `p == 0`
+                    // / `p != 1` are real comparisons (JsonReader's `peeked`
+                    // token cache), not boolean residue.
+                    || matches!(
+                        other.as_ref(),
+                        Expression::Local(n) if numeric_locals.contains(n)
+                    )
+                {
                     // restore
                     if is_int_const(left, 0) || is_int_const(left, 1) {
                         *right = other;
@@ -5291,15 +5322,21 @@ fn fold_const_condition(expr: &mut Expression) -> bool {
 /// unlocks another (`!(flag == 0)` → `flag != 0` → `flag`). Each rule
 /// strictly reduces negations/comparisons, so this terminates; the cap is
 /// belt-and-braces.
-fn simplify_condition_fixpoint(expr: &mut Expression) {
+fn simplify_condition_fixpoint(
+    expr: &mut Expression,
+    numeric_locals: &std::collections::HashSet<String>,
+) {
     for _ in 0..8 {
-        if !simplify_condition(expr) {
+        if !simplify_condition(expr, numeric_locals) {
             break;
         }
     }
 }
 
-fn simplify_conditions_recursive(stmts: &mut [Statement]) {
+fn simplify_conditions_recursive(
+    stmts: &mut [Statement],
+    numeric_locals: &std::collections::HashSet<String>,
+) {
     for stmt in stmts.iter_mut() {
         match stmt {
             Statement::If {
@@ -5307,18 +5344,18 @@ fn simplify_conditions_recursive(stmts: &mut [Statement]) {
                 then_body,
                 else_body,
             } => {
-                simplify_condition_fixpoint(condition);
-                simplify_conditions_recursive(then_body);
+                simplify_condition_fixpoint(condition, numeric_locals);
+                simplify_conditions_recursive(then_body, numeric_locals);
                 if let Some(eb) = else_body {
-                    simplify_conditions_recursive(eb);
+                    simplify_conditions_recursive(eb, numeric_locals);
                 }
             }
             Statement::While { condition, body } => {
-                simplify_condition_fixpoint(condition);
-                simplify_conditions_recursive(body);
+                simplify_condition_fixpoint(condition, numeric_locals);
+                simplify_conditions_recursive(body, numeric_locals);
             }
             Statement::Synchronized { body, .. } => {
-                simplify_conditions_recursive(body);
+                simplify_conditions_recursive(body, numeric_locals);
             }
             Statement::For {
                 init,
@@ -5327,27 +5364,27 @@ fn simplify_conditions_recursive(stmts: &mut [Statement]) {
                 body,
                 ..
             } => {
-                simplify_conditions_recursive(init);
-                simplify_conditions_recursive(update);
+                simplify_conditions_recursive(init, numeric_locals);
+                simplify_conditions_recursive(update, numeric_locals);
                 if let Some(cond) = condition {
-                    simplify_condition_fixpoint(cond);
+                    simplify_condition_fixpoint(cond, numeric_locals);
                 }
-                simplify_conditions_recursive(body);
+                simplify_conditions_recursive(body, numeric_locals);
             }
             Statement::Switch { discriminant, arms } => {
-                simplify_condition_fixpoint(discriminant);
+                simplify_condition_fixpoint(discriminant, numeric_locals);
                 for arm in arms {
-                    simplify_conditions_recursive(&mut arm.body);
+                    simplify_conditions_recursive(&mut arm.body, numeric_locals);
                 }
             }
-            Statement::ForEach { body, .. } => simplify_conditions_recursive(body),
+            Statement::ForEach { body, .. } => simplify_conditions_recursive(body, numeric_locals),
             Statement::TryCatch {
                 try_body,
                 catch_body,
                 ..
             } => {
-                simplify_conditions_recursive(try_body);
-                simplify_conditions_recursive(catch_body);
+                simplify_conditions_recursive(try_body, numeric_locals);
+                simplify_conditions_recursive(catch_body, numeric_locals);
             }
             _ => {}
         }
@@ -7254,6 +7291,28 @@ pub fn lower_method_to_ast(
     // Snapshot slot names for type attribution (slot -> source name).
     let slot_names: Vec<String> = machine.locals.iter().map(local_display_name).collect();
 
+    // Locals the forward analysis positively typed as integral. Used to keep
+    // `x == 0` / `x != 1` as real comparisons instead of collapsing them to
+    // `!x` / `x` (which assumes `x` is boolean).
+    let mut numeric_locals: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for (slot, name) in slot_names.iter().enumerate() {
+        if name.is_empty() || name == "this" {
+            continue;
+        }
+        if let Some(ty) = type_env.locals.get(slot)
+            && matches!(
+                ty,
+                crate::inference::JavaType::Int
+                    | crate::inference::JavaType::Long
+                    | crate::inference::JavaType::Char
+                    | crate::inference::JavaType::Byte
+                    | crate::inference::JavaType::Short
+            )
+        {
+            numeric_locals.insert(name.clone());
+        }
+    }
+
     // Restructure control flow (if/else from goto patterns)
     let restructured = restructure_control_flow(
         machine.statements,
@@ -7290,13 +7349,13 @@ pub fn lower_method_to_ast(
     // left over by constant folding, e.g. `if (0) ... else ...`).
     remove_dead_branches(&mut statements);
 
-    simplify_conditions_recursive(&mut statements);
+    simplify_conditions_recursive(&mut statements, &numeric_locals);
 
     // Non-boolean conditions (`i % 2`, `!(i % 2)`) are invalid Java; restore
     // explicit `!= 0` / `== 0` comparisons where the operand is not
     // boolean-shaped. Locals/invokes/field accesses stay bare: they are the
     // boolean re-typing heuristic's domain.
-    ensure_boolean_conditions_recursive(&mut statements);
+    ensure_boolean_conditions_recursive(&mut statements, &numeric_locals);
 
     // CFR-style ternary reconstruction: an if/else whose both branches only
     // assign the same variable (or return) collapses to `x = cond ? a : b`.
@@ -8524,12 +8583,13 @@ mod tests {
 
     #[test]
     fn simplifies_int_zero_comparison_to_bare_boolean() {
+        let empty = std::collections::HashSet::new();
         let mut ne = Expression::Binary {
             left: Box::new(Expression::Local("flag".to_string())),
             op: BinaryOp::Ne,
             right: Box::new(Expression::ConstInt(0)),
         };
-        assert!(simplify_condition(&mut ne));
+        assert!(simplify_condition(&mut ne, &empty));
         assert_eq!(ne, Expression::Local("flag".to_string()));
 
         let mut eq = Expression::Binary {
@@ -8537,7 +8597,7 @@ mod tests {
             op: BinaryOp::Eq,
             right: Box::new(Expression::ConstInt(0)),
         };
-        assert!(simplify_condition(&mut eq));
+        assert!(simplify_condition(&mut eq, &empty));
         assert_eq!(
             eq,
             Expression::Unary {
@@ -8545,6 +8605,30 @@ mod tests {
                 operand: Box::new(Expression::Local("flag".to_string())),
             }
         );
+    }
+
+    #[test]
+    fn keeps_zero_comparison_for_known_int_local() {
+        // `p` is a positively-typed int (e.g. JsonReader's `peeked` cache):
+        // `p == 0` / `p != 1` are real comparisons, not boolean residue.
+        let mut numeric = std::collections::HashSet::new();
+        numeric.insert("p".to_string());
+
+        let mut eq = Expression::Binary {
+            left: Box::new(Expression::Local("p".to_string())),
+            op: BinaryOp::Eq,
+            right: Box::new(Expression::ConstInt(0)),
+        };
+        assert!(!simplify_condition(&mut eq, &numeric));
+        assert!(matches!(eq, Expression::Binary { .. }));
+
+        let mut ne_one = Expression::Binary {
+            left: Box::new(Expression::Local("p".to_string())),
+            op: BinaryOp::Ne,
+            right: Box::new(Expression::ConstInt(1)),
+        };
+        assert!(!simplify_condition(&mut ne_one, &numeric));
+        assert!(matches!(ne_one, Expression::Binary { .. }));
     }
 
     #[test]
@@ -8559,7 +8643,10 @@ mod tests {
             op: BinaryOp::Ne,
             right: Box::new(Expression::ConstInt(0)),
         };
-        assert!(!simplify_condition(&mut cond));
+        assert!(!simplify_condition(
+            &mut cond,
+            &std::collections::HashSet::new()
+        ));
     }
 
     #[test]
@@ -8573,7 +8660,10 @@ mod tests {
                 right: Box::new(Expression::ConstInt(0)),
             }),
         };
-        assert!(simplify_condition(&mut cond));
+        assert!(simplify_condition(
+            &mut cond,
+            &std::collections::HashSet::new()
+        ));
         assert_eq!(cond, Expression::ConstInt(0));
     }
 
@@ -8586,7 +8676,10 @@ mod tests {
                 operand: Box::new(Expression::Local("x".to_string())),
             }),
         };
-        assert!(simplify_condition(&mut not_not));
+        assert!(simplify_condition(
+            &mut not_not,
+            &std::collections::HashSet::new()
+        ));
         assert_eq!(not_not, Expression::Local("x".to_string()));
 
         let mut not_null_eq = Expression::Unary {
@@ -8597,7 +8690,10 @@ mod tests {
                 right: Box::new(Expression::ConstNull),
             }),
         };
-        assert!(simplify_condition(&mut not_null_eq));
+        assert!(simplify_condition(
+            &mut not_null_eq,
+            &std::collections::HashSet::new()
+        ));
         assert_eq!(
             not_null_eq,
             Expression::Binary {

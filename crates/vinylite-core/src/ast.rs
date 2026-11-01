@@ -445,7 +445,8 @@ fn render_method(method: &MethodDecl, is_interface: bool) -> String {
 
     // Constructor or normal method
     if is_init {
-        out.push_str(&short_type(&method.class_name));
+        let class_norm = normalize_nested(&method.class_name);
+        out.push_str(class_norm.rsplit('.').next().unwrap_or(&class_norm));
         out.push('(');
         let params: Vec<String> = method
             .param_types
@@ -839,26 +840,47 @@ fn render_statement(stmt: &Statement, indent: usize) -> String {
 /// Normalize JVM internal nested-type separator `$` to Java source `.`.
 /// `com.foo.Outer$Inner` → `com.foo.Outer.Inner`
 /// Does NOT normalize `$<digits>` (anonymous classes).
+///
+/// Segments starting with `$` are atomic: gson's `$Gson$Types` is a real
+/// (top-level) class name, not a nested path. Splitting `.$Gson$Types`
+/// into `..Gson` used to emit invalid double-dot names.
 pub fn normalize_nested(ty: &str) -> String {
-    // Replace $X where X starts with a letter (named nested class),
-    // but not $1, $2, etc. (anonymous classes).
     let mut result = String::with_capacity(ty.len());
     let mut chars = ty.chars().peekable();
+    let mut at_segment_start = true;
+    let mut atomic_segment = false;
     while let Some(c) = chars.next() {
-        if c == '$' {
-            if let Some(&next) = chars.peek() {
-                if next.is_ascii_digit() {
-                    // Anonymous class: keep $ as-is
-                    result.push('$');
-                } else {
-                    // Named nested class: normalize to .
+        match c {
+            '$' => {
+                let next_is_letter = chars
+                    .peek()
+                    .is_some_and(|&next| next.is_ascii_alphabetic() || next == '_');
+                let named_nested = !at_segment_start && !atomic_segment && next_is_letter;
+                if named_nested {
                     result.push('.');
+                } else {
+                    result.push('$');
+                    if at_segment_start && next_is_letter {
+                        // `$Gson`-style segment: the whole segment is one
+                        // identifier; later `$`s stay literal until the
+                        // next `.` / `/` or non-identifier boundary.
+                        atomic_segment = true;
+                    }
                 }
-            } else {
-                result.push('$');
+                at_segment_start = false;
             }
-        } else {
-            result.push(c);
+            '.' | '/' => {
+                result.push(c);
+                at_segment_start = true;
+                atomic_segment = false;
+            }
+            _ => {
+                result.push(c);
+                at_segment_start = !c.is_ascii_alphanumeric() && c != '_';
+                if at_segment_start {
+                    atomic_segment = false;
+                }
+            }
         }
     }
     result
@@ -869,6 +891,31 @@ pub fn normalize_nested(ty: &str) -> String {
 fn normalize_type_name(ty: &str) -> String {
     let normalized = normalize_nested(ty);
     normalized.trim_start_matches('.').to_string()
+}
+
+#[test]
+fn normalizes_named_nested_to_dot() {
+    assert_eq!(
+        normalize_nested("com.foo.Outer$Inner"),
+        "com.foo.Outer.Inner"
+    );
+    assert_eq!(normalize_nested("Outer$A$B"), "Outer.A.B");
+}
+
+#[test]
+fn keeps_anonymous_and_led_dollar_segments_atomic() {
+    // Anonymous classes keep `$<digits>`.
+    assert_eq!(normalize_nested("Outer$1"), "Outer$1");
+    assert_eq!(
+        normalize_nested("com.google.gson.internal.$Gson$Types"),
+        "com.google.gson.internal.$Gson$Types"
+    );
+    // `$`-led segments never split, even when hosting inner names.
+    assert_eq!(
+        normalize_nested("com.google.gson.internal.$Gson$Types$WildcardTypeImpl"),
+        "com.google.gson.internal.$Gson$Types$WildcardTypeImpl"
+    );
+    assert_eq!(normalize_nested("$A$B"), "$A$B");
 }
 
 /// Strip package prefixes from a type name: "moscow.xenon.Xenon" → "Xenon".
@@ -913,9 +960,16 @@ fn short_type(ty: &str) -> String {
     let mut run_start: Option<usize> = None;
 
     let bytes_len = ty.len();
-    let flush = |out: &mut String, run: &str| match run.rsplit('.').next() {
-        Some(short) => out.push_str(short),
-        None => out.push_str(run),
+    let flush = |out: &mut String, run: &str| {
+        // If `run` is part of a nested type after generic arguments, e.g. `>EntrySet`,
+        // preserve the `.` separator so it renders as `>.EntrySet`.
+        if out.ends_with('>') {
+            out.push('.');
+        }
+        match run.rsplit('.').next() {
+            Some(short) => out.push_str(short),
+            None => out.push_str(run),
+        }
     };
 
     let mut i = 0;

@@ -567,6 +567,10 @@ fn collect_imports(class: &ClassFile, this_class: &str) -> Vec<String> {
             s
         };
         let dot = normalize_nested(&inner.replace('/', "."));
+        // Filter out raw generic signatures or illegal identifier characters that may appear in signatures
+        if dot.contains('<') || dot.contains(';') || dot.contains(':') {
+            return;
+        }
         if dot != this_dot
             && !is_java_lang_implicit(&dot)
             && Some(dot.as_str()) != this_pkg
@@ -584,6 +588,9 @@ fn collect_imports(class: &ClassFile, this_class: &str) -> Vec<String> {
             let obj_type = s[..end].trim_start_matches(':');
             s = &s[end..];
             let dot = normalize_nested(&obj_type.replace('/', "."));
+            if dot.contains('<') || dot.contains(';') || dot.contains(':') {
+                continue;
+            }
             if dot != this_dot
                 && !is_java_lang_implicit(&dot)
                 && Some(dot.as_str()) != this_pkg

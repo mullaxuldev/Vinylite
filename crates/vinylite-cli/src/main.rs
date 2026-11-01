@@ -245,28 +245,49 @@ fn process_jar(bytes: &[u8], output: &Option<PathBuf>, input: &Path, classpath: 
             "// class: unrecoverable".to_string()
         };
 
+        /// Split a JVM binary name into file-path components, honoring
+        /// `$`-nesting boundaries. A segment that *starts* with `$`
+        /// (gson's `$Gson$Types`) is a real top-level identifier, not an
+        /// enclosing type: splitting it produced `Gson/Types/...` paths
+        /// whose rewritten `package` line read `..Gson` and never compiled.
         fn java_file_path(jvm_class_name: &str) -> String {
-            let mut result = String::with_capacity(jvm_class_name.len());
-            let mut chars = jvm_class_name.chars().peekable();
-            while let Some(c) = chars.next() {
-                if c == '$' {
-                    if let Some(&next) = chars.peek() {
-                        if next.is_ascii_alphabetic() || next == '_' {
-                            result.push('/');
-                        } else {
-                            result.push('$');
-                        }
-                    } else {
-                        result.push('$');
+            jvm_nested_components(jvm_class_name).join("/")
+        }
+
+        fn jvm_nested_components(jvm_class_name: &str) -> Vec<String> {
+            let mut comps: Vec<String> = Vec::new();
+            for segment in jvm_class_name.split('/') {
+                if segment.starts_with('$') {
+                    comps.push(segment.to_string());
+                    continue;
+                }
+                let mut current = String::new();
+                let mut chars = segment.chars().peekable();
+                while let Some(c) = chars.next() {
+                    if c == '$'
+                        && chars
+                            .peek()
+                            .is_some_and(|&next| next.is_ascii_alphabetic() || next == '_')
+                    {
+                        comps.push(std::mem::take(&mut current));
+                        continue;
                     }
-                } else {
-                    result.push(c);
+                    current.push(c);
+                }
+                if !current.is_empty() {
+                    comps.push(current);
                 }
             }
-            result
+            comps
         }
 
         fn fix_nested_class_source(jvm_class_name: &str, source: &str) -> String {
+            // `$`-led components are top-level identifiers, never enclosing
+            // types: leave their package declarations and class names alone.
+            if jvm_class_name.split('/').any(|seg| seg.starts_with('$')) {
+                return source.to_string();
+            }
+
             let has_named_nested = jvm_class_name
                 .chars()
                 .collect::<Vec<_>>()
