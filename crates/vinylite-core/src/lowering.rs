@@ -6683,7 +6683,6 @@ fn split_walk_list(
                 catch_var,
                 catch_body,
                 resources,
-                finally_body: _,
                 ..
             } => {
                 split_walk_list(resources, declared, active, counters, reserved, used);
