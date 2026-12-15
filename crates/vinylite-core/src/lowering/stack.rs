@@ -967,7 +967,10 @@ impl<'a> StackMachine<'a> {
             // â”€â”€ Fields â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
             InstructionKind::Field { opcode, cp_index } => {
                 let (class, field, desc) = cp_field_ref(self.pool, *cp_index);
-                let short = short_name(&class);
+                // Nested holder classes render canonically
+                // (`ReflectionAccessFilter.FilterResult.ALLOW`), not in
+                // binary `$` form.
+                let short = crate::ast::normalize_nested(&short_name(&class));
 
                 match opcode {
                     0xb2 => {

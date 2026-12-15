@@ -260,8 +260,12 @@ pub fn build_class_decl_with_classpath(
         && let Some(parsed) = generics::parse_class_signature(sig)
     {
         let (tp, sup, ifaces) = generics::format_class_sig(&parsed);
-        let ifaces_dotted: Vec<String> = ifaces.iter().map(|i| internal_name_to_dot(i)).collect();
-        (tp, Some(sup), ifaces_dotted)
+        // Canonical nested form (`java.util.Map.Entry`), not binary `$`.
+        let ifaces_dotted: Vec<String> = ifaces
+            .iter()
+            .map(|i| normalize_nested(&internal_name_to_dot(i)))
+            .collect();
+        (tp, Some(normalize_nested(&sup)), ifaces_dotted)
     } else {
         let sup = generics::generic_super_name(
             get_class_name_from_pool(&class.constant_pool, class.super_class)
@@ -271,9 +275,13 @@ pub fn build_class_decl_with_classpath(
         let ifaces_dotted: Vec<String> = class
             .interfaces
             .iter()
-            .map(|i| internal_name_to_dot(i))
+            .map(|i| normalize_nested(&internal_name_to_dot(i)))
             .collect();
-        (String::new(), sup, ifaces_dotted)
+        (
+            String::new(),
+            sup.map(|s| normalize_nested(&s)),
+            ifaces_dotted,
+        )
     };
     let type_params = with_undeclared_type_vars(class, type_params);
 
