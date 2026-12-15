@@ -302,9 +302,7 @@ fn process_jar(bytes: &[u8], output: &Option<PathBuf>, input: &Path, classpath: 
                     depth += 1;
                 }
                 b'}' => {
-                    if depth > 0 {
-                        depth -= 1;
-                    }
+                    depth = depth.saturating_sub(1);
                     if depth == 0
                         && let Some(open) = current_open.take()
                     {
@@ -443,6 +441,332 @@ fn process_jar(bytes: &[u8], output: &Option<PathBuf>, input: &Path, classpath: 
         out
     }
 
+    /// True when the class declaration introduces an enum (not a `class`
+    /// merely mentioning "enum" somewhere).
+    fn is_enum_source(source: &str) -> bool {
+        let decl_end = source.find('{').unwrap_or(source.len());
+        source[..decl_end].split_whitespace().any(|t| t == "enum")
+    }
+
+    /// Extract the members of an anonymous class, dropping its synthetic
+    /// `(String name, int ordinal)` constructor and re-indenting them for
+    /// placement inside an enum constant body.
+    fn anonymous_class_members(sub_source: &str) -> Option<String> {
+        let (open, close) = find_type_body(sub_source)?;
+        let decl = &sub_source[..open];
+        let ctor_name = decl
+            .split("class ")
+            .nth(1)?
+            .split(|c: char| c.is_whitespace() || c == '<' || c == '{')
+            .next()?
+            .to_string();
+        let body = remove_ctor_block(&sub_source[open + 1..close], &ctor_name);
+        let mut members = String::new();
+        for line in body.trim_matches('\n').lines() {
+            if line.trim().is_empty() {
+                members.push('\n');
+            } else {
+                members.push_str("    ");
+                members.push_str(line);
+                members.push('\n');
+            }
+        }
+        // Inside the constant body the anonymous class is gone: calls it made
+        // to itself (e.g. `Enum$1.helper(...)`, resolved up to the enum's
+        // static method) must become unqualified so they still resolve.
+        let qualified = format!("{ctor_name}.");
+        Some(members.replace(&qualified, ""))
+    }
+
+    /// Drop a single-line-declared constructor (`Name(...) { ... }`) and its
+    /// balanced body from the given class body text.
+    fn remove_ctor_block(body: &str, ctor_name: &str) -> String {
+        let mut out = String::with_capacity(body.len());
+        let bytes = body.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            let line_end = body[i..]
+                .find('\n')
+                .map(|p| i + p + 1)
+                .unwrap_or(body.len());
+            let line = &body[i..line_end];
+            let trimmed = line.trim_start();
+            let is_ctor = trimmed.starts_with(ctor_name)
+                && trimmed.contains('(')
+                && trimmed.trim_end().ends_with('{');
+            if !is_ctor {
+                out.push_str(line);
+                i = line_end;
+                continue;
+            }
+            // Skip to the matching closing brace, then through end of line.
+            let mut depth: i32 = 0;
+            let mut started = false;
+            let mut j = i;
+            while j < bytes.len() {
+                match bytes[j] {
+                    b'{' => {
+                        depth += 1;
+                        started = true;
+                    }
+                    b'}' => {
+                        depth -= 1;
+                        if started && depth == 0 {
+                            j += 1;
+                            while j < bytes.len() && bytes[j] != b'\n' {
+                                j += 1;
+                            }
+                            if j < bytes.len() {
+                                j += 1;
+                            }
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+                j += 1;
+            }
+            i = j;
+        }
+        out
+    }
+
+    /// Map `Enum$N` internal names to the ordinal of the enum constant whose
+    /// body they implement, read from the enum's `<clinit>` bytecode.
+    fn anonymous_enum_ordinals(
+        class: &vinylite_core::classfile::ClassFile,
+    ) -> HashMap<String, i32> {
+        use vinylite_core::bytecode::InstructionKind;
+        let mut result = HashMap::new();
+        for method in &class.methods {
+            if get_utf8_from_pool(&class.constant_pool, method.name_index).as_deref()
+                != Some("<clinit>")
+            {
+                continue;
+            }
+            let Some(code) = &method.code else {
+                continue;
+            };
+            let instrs = &code.instructions;
+            for (i, instr) in instrs.iter().enumerate() {
+                let InstructionKind::Type {
+                    opcode: 0xbb,
+                    cp_index,
+                } = &instr.kind
+                else {
+                    continue;
+                };
+                let Some(name) = cp_class_name(&class.constant_pool, *cp_index) else {
+                    continue;
+                };
+                let Some(dollar) = name.rfind('$') else {
+                    continue;
+                };
+                if !name[dollar + 1..].chars().all(|c| c.is_ascii_digit()) {
+                    continue;
+                }
+                // `new $N; dup; ldc "NAME"; iconst ordinal; invokespecial`
+                let mut ordinal = None;
+                for next in &instrs[i + 1..] {
+                    match &next.kind {
+                        InstructionKind::Iconst(v) => {
+                            ordinal = Some(*v);
+                            break;
+                        }
+                        InstructionKind::Bipush(v) => {
+                            ordinal = Some(*v as i32);
+                            break;
+                        }
+                        InstructionKind::Sipush(v) => {
+                            ordinal = Some(*v as i32);
+                            break;
+                        }
+                        InstructionKind::Invoke { opcode: 0xb7, .. } => break,
+                        _ => {}
+                    }
+                }
+                if let Some(ordinal) = ordinal {
+                    result.insert(name, ordinal);
+                }
+            }
+        }
+        result
+    }
+
+    fn cp_class_name(
+        pool: &[vinylite_core::recovery::Recoverable<
+            vinylite_core::classfile::ConstantPoolEntry,
+        >],
+        index: u16,
+    ) -> Option<String> {
+        match pool.get(index as usize) {
+            Some(vinylite_core::recovery::Recoverable::Present(
+                vinylite_core::classfile::ConstantPoolEntry::Class { name_index },
+            )) => get_utf8_from_pool(pool, *name_index),
+            _ => None,
+        }
+    }
+
+    /// Attach `members` as the body of the enum constant at `ordinal`.
+    fn attach_enum_constant_body(source: &str, ordinal: usize, members: &str) -> Option<String> {
+        let (open, _close) = find_type_body(source)?;
+        let bytes = source.as_bytes();
+        // Find the top-level `;` that terminates the constant list.
+        let mut i = open + 1;
+        let mut depth: i32 = 0;
+        let mut semi = None;
+        while i < bytes.len() {
+            match bytes[i] {
+                b'"' => {
+                    i = skip_string(bytes, i);
+                    continue;
+                }
+                b'\'' => {
+                    i = skip_char(bytes, i);
+                    continue;
+                }
+                b'/' if i + 1 < bytes.len() && bytes[i + 1] == b'/' => {
+                    i = skip_line_comment(bytes, i);
+                    continue;
+                }
+                b'/' if i + 1 < bytes.len() && bytes[i + 1] == b'*' => {
+                    i = skip_block_comment(bytes, i);
+                    continue;
+                }
+                b'(' | b'[' | b'{' => depth += 1,
+                b')' | b']' | b'}' => depth -= 1,
+                b';' if depth == 0 => {
+                    semi = Some(i);
+                    break;
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        let semi = semi?;
+        let consts = &source[open + 1..semi];
+
+        // Split the constant list at top-level commas, keeping exact offsets.
+        let cbytes = consts.as_bytes();
+        let mut starts = vec![0usize];
+        let mut depth: i32 = 0;
+        let mut i = 0;
+        while i < cbytes.len() {
+            match cbytes[i] {
+                b'"' => {
+                    i = skip_string(cbytes, i);
+                    continue;
+                }
+                b'\'' => {
+                    i = skip_char(cbytes, i);
+                    continue;
+                }
+                b'/' if i + 1 < cbytes.len() && cbytes[i + 1] == b'/' => {
+                    i = skip_line_comment(cbytes, i);
+                    continue;
+                }
+                b'/' if i + 1 < cbytes.len() && cbytes[i + 1] == b'*' => {
+                    i = skip_block_comment(cbytes, i);
+                    continue;
+                }
+                b'(' | b'[' | b'{' => depth += 1,
+                b')' | b']' | b'}' => depth -= 1,
+                b',' if depth == 0 => starts.push(i + 1),
+                _ => {}
+            }
+            i += 1;
+        }
+        if ordinal >= starts.len() {
+            return None;
+        }
+        let mut segments: Vec<String> = Vec::with_capacity(starts.len());
+        for k in 0..starts.len() {
+            let end = if k + 1 < starts.len() {
+                starts[k + 1] - 1
+            } else {
+                consts.len()
+            };
+            segments.push(consts[starts[k]..end].to_string());
+        }
+        let segment = segments[ordinal].trim_end().to_string();
+        if segment.is_empty() {
+            return None;
+        }
+        segments[ordinal] = format!("{segment} {{\n{members}    }}");
+        let new_consts = segments.join(",");
+        let mut result = String::with_capacity(source.len() + members.len() + 16);
+        result.push_str(&source[..open + 1]);
+        result.push_str(&new_consts);
+        result.push_str(&source[semi..]);
+        Some(result)
+    }
+
+    /// Qualified names from `import ...;` lines, skipping static imports.
+    fn extract_imports(source: &str) -> Vec<String> {
+        source
+            .lines()
+            .filter_map(|line| {
+                let line = line.trim();
+                let rest = line.strip_prefix("import ")?;
+                if rest.starts_with("static ") {
+                    return None;
+                }
+                Some(rest.trim_end_matches(';').trim().to_string())
+            })
+            .collect()
+    }
+
+    /// Insert any new `import` lines after the existing package/import block.
+    fn add_imports(source: &str, imports: &[String]) -> String {
+        let existing: std::collections::HashSet<String> =
+            extract_imports(source).into_iter().collect();
+        let mut simple_names: std::collections::HashSet<&str> = existing
+            .iter()
+            .filter_map(|i| i.rsplit('.').next())
+            .collect();
+        let mut additions: Vec<String> = Vec::new();
+        for import in imports {
+            if existing.contains(import) || additions.iter().any(|a| a == import) {
+                continue;
+            }
+            let simple = import.rsplit('.').next().unwrap_or("");
+            if !simple_names.insert(simple) {
+                continue;
+            }
+            additions.push(import.clone());
+        }
+        if additions.is_empty() {
+            return source.to_string();
+        }
+        additions.sort();
+        additions.dedup();
+
+        // Insert after the last `package`/`import` line.
+        let mut offset = 0usize;
+        let mut insert_at = 0usize;
+        for line in source.split_inclusive('\n') {
+            let t = line.trim_start();
+            if t.starts_with("package ") || t.starts_with("import ") {
+                insert_at = offset + line.len();
+            }
+            offset += line.len();
+        }
+        if insert_at == 0 {
+            insert_at = source.find('\n').map(|i| i + 1).unwrap_or(0);
+        }
+        let mut block = String::new();
+        for import in additions {
+            block.push_str("import ");
+            block.push_str(&import);
+            block.push_str(";\n");
+        }
+        let mut result = String::with_capacity(source.len() + block.len());
+        result.push_str(&source[..insert_at]);
+        result.push_str(&block);
+        result.push_str(&source[insert_at..]);
+        result
+    }
+
     // Start from the raw per-class sources. Flat (`$`-named) classes keep
     // their original package and declaration; named inner classes are merged
     // into their enclosing type below.
@@ -512,6 +836,66 @@ fn process_jar(bytes: &[u8], output: &Option<PathBuf>, input: &Path, classpath: 
             .collect();
         source = merge_inner_classes(&source, &inner_sources);
         merged_sources.insert(outer.clone(), source);
+    }
+
+    // Merge anonymous enum-constant subclasses (`Enum$1`, `Enum$2`, ...) back
+    // into their enum as constant bodies. Left alone they render as top-level
+    // `class Enum$1 extends Enum`, which javac rejects ("enum types are not
+    // extensible" / "cannot inherit from final").
+    let class_by_internal: HashMap<String, &vinylite_core::classfile::ClassFile> = entries
+        .iter()
+        .filter_map(|e| e.class.as_ref().map(|c| (e.name.replace(".class", ""), c)))
+        .collect();
+    let mut enum_imports: HashMap<String, Vec<String>> = HashMap::new();
+    for entry in &entries {
+        let internal = entry.name.replace(".class", "");
+        let last_seg = internal.rsplit('/').next().unwrap_or(&internal);
+        let Some(dollar) = last_seg.rfind('$') else {
+            continue;
+        };
+        let digits = &last_seg[dollar + 1..];
+        if digits.is_empty() || !digits.chars().all(|c| c.is_ascii_digit()) {
+            continue;
+        }
+        let parent = internal[..internal.len() - digits.len() - 1].to_string();
+        let Some(enum_source) = merged_sources.get(&parent).cloned() else {
+            continue;
+        };
+        if !is_enum_source(&enum_source) {
+            continue;
+        }
+        let Some(sub_source) = merged_sources.get(&internal).cloned() else {
+            continue;
+        };
+        if !sub_source.contains(" extends ") {
+            continue;
+        }
+        let ordinal = class_by_internal
+            .get(&parent)
+            .and_then(|class| anonymous_enum_ordinals(class).get(&internal).copied())
+            .unwrap_or_else(|| digits.parse::<i32>().unwrap_or(0));
+        let Some(members) = anonymous_class_members(&sub_source) else {
+            continue;
+        };
+        let Some(new_source) = attach_enum_constant_body(&enum_source, ordinal as usize, &members)
+        else {
+            continue;
+        };
+        let parent_simple = parent.rsplit('/').next().unwrap_or("");
+        for import in extract_imports(&sub_source) {
+            let simple = import.rsplit('.').next().unwrap_or("");
+            if simple == parent_simple {
+                continue;
+            }
+            enum_imports.entry(parent.clone()).or_default().push(import);
+        }
+        merged_sources.insert(parent.clone(), new_source);
+        merged_away.insert(internal);
+    }
+    for (parent, imports) in enum_imports {
+        if let Some(source) = merged_sources.get(&parent).cloned() {
+            merged_sources.insert(parent, add_imports(&source, &imports));
+        }
     }
 
     let mut rendered: Vec<(String, String)> = Vec::new();

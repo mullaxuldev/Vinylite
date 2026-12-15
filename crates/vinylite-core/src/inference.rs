@@ -323,10 +323,18 @@ pub fn infer_types(
         }
     }
 
-    // Final locals = best snapshot from the method body
+    // Final locals = best snapshot from the method body. Walk the snapshots
+    // in bytecode order: `HashMap::values()` iteration is randomized per run,
+    // so taking the "last" typed snapshot from it made the chosen local type
+    // (e.g. `int` vs `boolean`) vary between decompilations.
+    let mut offsets: Vec<usize> = locals_at.keys().copied().collect();
+    offsets.sort_unstable();
     let mut final_locals = initial_locals.clone();
     for (i, slot) in final_locals.iter_mut().enumerate().take(max_locals) {
-        for locals in locals_at.values() {
+        for offset in &offsets {
+            let Some(locals) = locals_at.get(offset) else {
+                continue;
+            };
             if let Some(ty) = locals.get(i)
                 && *ty != JavaType::Unknown
                 && *ty != JavaType::Null

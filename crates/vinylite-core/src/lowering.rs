@@ -7690,11 +7690,7 @@ fn dedupe_catch_walk(
     for stmt in stmts.iter_mut() {
         match stmt {
             Statement::Assign { value, .. } => dedupe_catch_walk_expr(value, used, next),
-            Statement::VarDecl { value, .. } => {
-                if let Some(v) = value {
-                    dedupe_catch_walk_expr(v, used, next);
-                }
-            }
+            Statement::VarDecl { value: Some(v), .. } => dedupe_catch_walk_expr(v, used, next),
             Statement::Expression(expr) => dedupe_catch_walk_expr(expr, used, next),
             Statement::If {
                 condition,

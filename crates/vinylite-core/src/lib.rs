@@ -225,6 +225,15 @@ pub fn build_class_decl_with_classpath(
     let is_interface = class.access_flags & 0x0200 != 0;
     let is_annotation = is_interface && class.access_flags & 0x2000 != 0;
 
+    // Detect enum: direct subclass of java.lang.Enum (possibly with type args).
+    // NOTE: anonymous enum-constant subclasses (e.g. `Foo$1`) must NOT count
+    // as enums even if they carry ACC_ENUM — their superclass is the enum
+    // itself, not java.lang.Enum.
+    let is_enum = super_name
+        .as_ref()
+        .map(|s| s.split('<').next().unwrap_or(s) == "java.lang.Enum")
+        .unwrap_or(false);
+
     // Collect known field names
     let known_fields: std::collections::HashSet<String> = class
         .fields
@@ -391,6 +400,30 @@ pub fn build_class_decl_with_classpath(
             }
         };
 
+        // Enum constructors carry the compiler-synthesized
+        // `(String name, int ordinal)` prefix and an illegal
+        // `super(name, ordinal)` call (enums cannot call `super`). Strip the
+        // prefix and drop the constructor entirely when nothing declared
+        // remains.
+        if is_enum
+            && method_name == "<init>"
+            && method_decl.param_types.len() >= 2
+            && method_decl.param_types[0] == "java.lang.String"
+            && method_decl.param_types[1] == "int"
+        {
+            method_decl.param_types.drain(0..2);
+            method_decl.param_names.drain(0..2);
+            if matches!(
+                method_decl.statements.first(),
+                Some(Statement::Expression(Expression::Invoke { target, .. })) if target == "super"
+            ) {
+                method_decl.statements.remove(0);
+            }
+            if method_decl.param_types.is_empty() && method_decl.statements.is_empty() {
+                continue;
+            }
+        }
+
         method_decl.name = method_name;
         method_decl.access_flags = method.access_flags;
         // Annotations render from pool-free short strings computed here,
@@ -416,15 +449,6 @@ pub fn build_class_decl_with_classpath(
         .into_iter()
         .filter(|m| !m.name.starts_with("lambda$") && m.access_flags & HIDDEN_METHOD_FLAGS == 0)
         .collect();
-
-    // Detect enum: direct subclass of java.lang.Enum (possibly with type args).
-    // NOTE: anonymous enum-constant subclasses (e.g. `Foo$1`) must NOT count
-    // as enums even if they carry ACC_ENUM — their superclass is the enum
-    // itself, not java.lang.Enum.
-    let is_enum = super_name
-        .as_ref()
-        .map(|s| s.split('<').next().unwrap_or(s) == "java.lang.Enum")
-        .unwrap_or(false);
 
     // Collect enum constants from static field initializers
     let enum_constants = if is_enum {
