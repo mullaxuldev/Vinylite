@@ -439,6 +439,18 @@ fn render_method(method: &MethodDecl, is_interface: bool) -> String {
     if is_abstract {
         out.push_str("abstract ");
     }
+    // Interface methods with bodies are `default` (or static/private).
+    if is_interface
+        && !is_init
+        && !is_clinit
+        && !is_abstract
+        && !is_native
+        && method.access_flags & 0x0008 == 0
+        && method.access_flags & 0x0002 == 0
+        && !method.statements.is_empty()
+    {
+        out.push_str("default ");
+    }
     if method.access_flags & 0x0800 != 0 {
         out.push_str("strictfp ");
     }

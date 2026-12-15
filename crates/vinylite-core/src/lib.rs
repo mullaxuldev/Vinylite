@@ -817,22 +817,42 @@ fn collect_imports(class: &ClassFile, this_class: &str) -> Vec<String> {
     };
 
     let scan_desc = |desc: &str, imports: &mut Vec<String>| {
-        let mut s = desc;
-        while let Some(idx) = s.find('L') {
-            s = &s[idx + 1..];
-            let end = s.find([';', '<']).unwrap_or(s.len());
-            let obj_type = s[..end].trim_start_matches(':');
-            s = &s[end..];
-            let dot = normalize_nested(&obj_type.replace('/', "."));
-            if dot.contains('<') || dot.contains(';') || dot.contains(':') {
-                continue;
-            }
-            if dot != this_dot
-                && !is_java_lang_implicit(&dot)
-                && Some(dot.as_str()) != this_pkg
-                && dot.contains('.')
-            {
-                imports.push(dot);
+        // Tokenize the descriptor/signature grammar instead of searching
+        // for `L` anywhere: a bare `L` may be a type variable name
+        // (`<L:Ljava/lang/Object;>`), and class types also follow
+        // primitives and `;` (`(ILjava/lang/String;)V`), so predecessor
+        // heuristics misfire both ways (`Ljava.lang.Object`).
+        let bytes = desc.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            match bytes[i] {
+                b'L' => {
+                    let name_start = i + 1;
+                    let mut j = name_start;
+                    while j < bytes.len() && bytes[j].is_ascii_alphanumeric()
+                        || matches!(bytes.get(j), Some(b'_' | b'/' | b'$'))
+                    {
+                        j += 1;
+                    }
+                    let obj_type = &desc[name_start..j];
+                    let dot = normalize_nested(&obj_type.replace('/', "."));
+                    if dot != this_dot
+                        && !is_java_lang_implicit(&dot)
+                        && Some(dot.as_str()) != this_pkg
+                        && dot.contains('.')
+                    {
+                        imports.push(dot);
+                    }
+                    i = j;
+                }
+                b'T' => {
+                    // Type variable: skip `T<name>;`.
+                    i += 1;
+                    while i < bytes.len() && bytes[i] != b';' {
+                        i += 1;
+                    }
+                }
+                _ => i += 1,
             }
         }
     };
