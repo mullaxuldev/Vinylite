@@ -158,14 +158,14 @@ Measured where recovery-first matters, not just on clean libraries:
   `@Override` 205 vs 284 (the rest needs JDK supertypes on the
   classpath).
 - **Recompilability** (whole-output `javac`, errors): commons-lang3
-  **4** vs CFR's 198; commons-io **2** vs 110; gson **644** vs CFR's
-  16 (both latest measured; gson figure from `bench/bench.bat`, see
-  `bench/README.md`). Gson's remaining errors are dominated by
-  unresolved symbols (345: unrendered type parameters such as
-  `class TypeAdapter` instead of `class TypeAdapter<T>`, missing
-  imports), ambiguous imports (`Date`, `value`), and primitive/
-  boolean mis-typing. Output is deterministic: two runs are
-  byte-identical (`bench/diffruns.bat`). Methodology note:
+  **4** vs CFR's 198; commons-io **2** vs 110; gson **333** vs CFR's
+  16 (gson figure from `bench/bench.bat`, see `bench/README.md`).
+  Gson's remaining errors are dominated by slot-reuse local typing
+  (one bytecode slot rendered with a single name/type across
+  incompatible uses), generic conversions on raw instantiations of
+  anonymous subclasses, and try/catch restructuring leftovers.
+  Output is deterministic: two runs are byte-identical
+  (`bench/diffruns.bat`). Methodology note:
   `module-info.class` is skipped (like CFR) because even a broken
   `module-info.java` in the set makes javac bail out early and
   under-report errors by ~100x.

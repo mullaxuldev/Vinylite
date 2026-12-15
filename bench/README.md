@@ -26,4 +26,5 @@ Methodology notes:
   javac bail out early and under-report errors massively (see README).
 
 Baseline when this harness landed: gson 2.11.0 → 644 javac errors,
-644 on repeated runs, `diffruns` diff count 0.
+644 on repeated runs, `diffruns` diff count 0. (Since reduced to 333
+by the import/type-variable/literal-coercion fixes that followed.)
