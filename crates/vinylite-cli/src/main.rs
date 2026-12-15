@@ -835,6 +835,25 @@ fn process_jar(bytes: &[u8], output: &Option<PathBuf>, input: &Path, classpath: 
             .filter_map(|i| merged_sources.get(i).cloned())
             .collect();
         source = merge_inner_classes(&source, &inner_sources);
+        // The inner sources' import blocks die with their headers; types
+        // only they referenced (Field, SerializedName, ...) must arrive in
+        // the outer file or javac cannot find them.
+        let outer_simple = outer
+            .rsplit('/')
+            .next()
+            .unwrap_or(outer)
+            .rsplit('$')
+            .next()
+            .unwrap_or(outer);
+        let mut inner_imports: Vec<String> = Vec::new();
+        for inner in &inner_sources {
+            for imp in extract_imports(inner) {
+                if imp.rsplit('.').next() != Some(outer_simple) {
+                    inner_imports.push(imp);
+                }
+            }
+        }
+        source = add_imports(&source, &inner_imports);
         merged_sources.insert(outer.clone(), source);
     }
 

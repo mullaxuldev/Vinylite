@@ -655,7 +655,13 @@ fn collect_imports(class: &ClassFile, this_class: &str) -> Vec<String> {
         };
         let dot = normalize_nested(&inner.replace('/', "."));
         // Filter out raw generic signatures or illegal identifier characters that may appear in signatures
-        if dot.contains('<') || dot.contains(';') || dot.contains(':') {
+        if dot.contains('<')
+            || dot.contains(';')
+            || dot.contains(':')
+            || dot.ends_with('.')
+            || dot.starts_with('.')
+            || dot.contains("..")
+        {
             return;
         }
         if dot != this_dot
@@ -772,6 +778,27 @@ fn collect_imports(class: &ClassFile, this_class: &str) -> Vec<String> {
             && dotted.contains('.')
         {
             imports.push(dotted);
+        }
+    }
+
+    // Nested types used through their outer class (`Map.Entry`) need the
+    // outer class imported as well: `import java.util.Map.Entry` alone
+    // leaves bare `Map` unresolved ("package Map does not exist"). Add
+    // every $-prefix of every referenced nested class as its own import;
+    // the render filter emits only ones whose name the body uses.
+    for entry in &class.constant_pool {
+        if let Recoverable::Present(ConstantPoolEntry::Class { name_index }) = entry
+            && let Some(raw) = get_utf8_from_pool(&class.constant_pool, *name_index)
+            && raw.contains('$')
+        {
+            for (pos, _) in raw.match_indices('$') {
+                // A `$` at a segment start (`pkg/$Gson$Types`) is part of an
+                // atomic flat class name; its prefix is a package, not a
+                // type, and must not become an import candidate.
+                if pos > 0 && !raw[..pos].ends_with('/') {
+                    add_type(&raw[..pos], &mut imports);
+                }
+            }
         }
     }
 
