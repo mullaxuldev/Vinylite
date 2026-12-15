@@ -306,7 +306,10 @@ impl ClassDecl {
                 && (field.name.starts_with('$')
                     || field.name == "ENUM$VALUES"
                     || field.name == "INSTANCE"
-                    || self.enum_constants.contains(&field.name))
+                    || self
+                        .enum_constants
+                        .iter()
+                        .any(|c| c.split('(').next() == Some(field.name.as_str())))
             {
                 continue;
             }

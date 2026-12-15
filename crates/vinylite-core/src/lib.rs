@@ -526,7 +526,7 @@ pub fn build_class_decl_with_classpath(
 
     // Collect enum constants from static field initializers
     let enum_constants = if is_enum {
-        collect_enum_constants(class)
+        collect_enum_constants(class, &static_inits)
     } else {
         vec![]
     };
@@ -727,9 +727,44 @@ fn with_undeclared_type_vars(class: &ClassFile, type_params: String) -> String {
     }
 }
 
+/// Render one enum constant entry from its <clinit> initializer:
+/// `NAME` when the constructor declares no user arguments, else
+/// `NAME(arg, ...)` with the synthetic `(name, ordinal)` pair dropped.
+fn render_enum_constant(
+    field_name: &str,
+    static_inits: &std::collections::HashMap<String, Expression>,
+) -> String {
+    let Some(Expression::New { args, .. }) = static_inits.get(field_name) else {
+        return field_name.to_string();
+    };
+    let user_args: &[Expression] = match args.as_slice() {
+        [
+            Expression::ConstString(_),
+            Expression::ConstInt(_),
+            rest @ ..,
+        ] => rest,
+        _ => args.as_slice(),
+    };
+    if user_args.is_empty() {
+        field_name.to_string()
+    } else {
+        let rendered: Vec<String> = user_args
+            .iter()
+            .map(crate::ast::render_expression_pub)
+            .collect();
+        format!("{}({})", field_name, rendered.join(", "))
+    }
+}
+
 /// Collect enum constants by looking at static field assignments in <clinit>.
 /// Enum constants are static fields whose type is the enum class itself.
-fn collect_enum_constants(class: &ClassFile) -> Vec<String> {
+/// Entries render as `NAME` or `NAME(args...)` with the synthetic
+/// `(name, ordinal)` prefix dropped; constructor arguments are essential
+/// for enums whose declared constructor takes parameters.
+fn collect_enum_constants(
+    class: &ClassFile,
+    static_inits: &std::collections::HashMap<String, Expression>,
+) -> Vec<String> {
     let class_name = get_class_name(class).unwrap_or_default();
 
     // Look through methods for <clinit> which assigns enum constants
@@ -770,7 +805,7 @@ fn collect_enum_constants(class: &ClassFile) -> Vec<String> {
                         && !field_name.starts_with('$')
                         && field_name != "<clinit>"
                     {
-                        constants.push(field_name);
+                        constants.push(render_enum_constant(&field_name, static_inits));
                     }
                 }
                 i += 1;
