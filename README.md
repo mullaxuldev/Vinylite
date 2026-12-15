@@ -31,6 +31,8 @@ obfuscated, and partially corrupted classfiles instead of giving up on them.
 - discarded method calls kept as expression statements (`sb.append("x");`);
 - non-boolean conditions restored to valid Java (`if (i % 2 != 0)`),
   incl. reference comparisons (`in.peek() == JsonToken.NULL`);
+- enum constructors cleaned of their synthetic `(String, int)` prefix,
+  and enum-constant method overrides folded back into constant bodies;
 - `synchronized` blocks reconstructed from monitorenter/monitorexit
   pairing, with correct `final`/`synchronized`/`native`/`abstract`
   modifiers; bridge/synthetic methods hidden like CFR/Vineflower do;
@@ -55,11 +57,11 @@ registry cache.
 
 ## Install
 
-Grab a prebuilt binary from [Releases](https://github.com/oaniggggga/vinylite/releases)
+Grab a prebuilt binary from [Releases](https://github.com/mullaxuldev/Vinylite/releases)
 (Linux / macOS x64 + ARM64 / Windows), or build from source:
 
 ```powershell
-cargo install --git https://github.com/oaniggggga/vinylite
+cargo install --git https://github.com/mullaxuldev/Vinylite
 ```
 
 ## Example
@@ -111,20 +113,21 @@ and JIT that Vinylite does not pay):
 
 | Jar | Classes | Vinylite | CFR 0.152 | Speedup |
 |---|---|---|---|---|
-| gson 2.11.0 | 224 | **0.20 s** | 1.59 s | 7.8x |
+| gson 2.11.0 | 224 | **0.30 s** | 1.59 s | 5.3x |
 | commons-lang3 3.14.0 | 404 | **0.53 s** | 3.75 s | 7.1x |
 | commons-io 2.15.1 | 339 | **0.32 s** | 2.39 s | 7.1x |
 
-Vinylite emits one `.java` per classfile including every nested/anonymous
-class; CFR inlines most anonymous classes into their parent and skips
-`module-info`, so file counts differ by design.
+Vinylite folds named inner classes back into their outer type and
+enum-constant bodies (`Enum$1` subclasses overriding methods) back into
+the enum; anonymous classes and `$`-led flat types stay separate files.
+CFR inlines more aggressively and skips `module-info`, so file counts
+differ by design.
 
 Known output gaps vs CFR (measured on the same jars): guarded resource
 close with conditional `addSuppressed` outside the classic javac shapes
 stays expanded instead of folding into `try (...)` — 9 leftover
 suppression calls on commons-io vs CFR's 6 (3 vs 2 on
-commons-lang3); enum constant bodies with method overrides also render
-better in CFR. Speed and robustness (zero panics across
+commons-lang3). Speed and robustness (zero panics across
 the corpora, per-class panic isolation) are Vinylite's current strengths.
 Try/catch coverage on commons-lang3: 77 try + 7 try-with-resources
 blocks vs CFR's 89 + 10 (on commons-io: 33 TWR vs 41); multi-catch,
@@ -155,13 +158,17 @@ Measured where recovery-first matters, not just on clean libraries:
   `@Override` 205 vs 284 (the rest needs JDK supertypes on the
   classpath).
 - **Recompilability** (whole-output `javac`, errors): commons-lang3
-  **4** vs CFR's 198; commons-io **2** vs 110; gson 1886 vs 16 —
-  gson is dominated by unrendered class type parameters (`class
-  TypeAdapter` instead of `class TypeAdapter<T>`), the next feature
-  on the roadmap. Methodology note: `module-info.class` is skipped
-  (like CFR) because even a broken `module-info.java` in the set
-  makes javac bail out early and under-report errors by ~100x —
-  earlier gson figures measured with it present are retracted.
+  **4** vs CFR's 198; commons-io **2** vs 110; gson **644** vs CFR's
+  16 (both latest measured; gson figure from `bench/bench.bat`, see
+  `bench/README.md`). Gson's remaining errors are dominated by
+  unresolved symbols (345: unrendered type parameters such as
+  `class TypeAdapter` instead of `class TypeAdapter<T>`, missing
+  imports), ambiguous imports (`Date`, `value`), and primitive/
+  boolean mis-typing. Output is deterministic: two runs are
+  byte-identical (`bench/diffruns.bat`). Methodology note:
+  `module-info.class` is skipped (like CFR) because even a broken
+  `module-info.java` in the set makes javac bail out early and
+  under-report errors by ~100x.
 
 ## Development
 
@@ -172,6 +179,9 @@ cargo test --workspace
 ```
 
 CI runs fmt check, clippy `-D warnings`, tests and a release build on every push.
+
+Recompilation benchmark (decompile + whole-output `javac` error count):
+`bench\bench.bat` — see `bench/README.md`.
 
 ## License
 
