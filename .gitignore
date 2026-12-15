@@ -24,3 +24,9 @@ Thumbs.db
 
 # scratch comparison output
 xenon_new_out.java
+
+# local decompile scratch and helper scripts (never source)
+decompiled_*/
+find_tools.py
+inspect_jar.py
+run_decompile.py
