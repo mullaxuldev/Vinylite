@@ -918,6 +918,23 @@ fn keeps_anonymous_and_led_dollar_segments_atomic() {
     assert_eq!(normalize_nested("$A$B"), "$A$B");
 }
 
+#[test]
+fn invoke_target_keeps_dollar_in_field_receivers() {
+    // Synthetic capture fields (`val$longAdapter`) must not be rewritten
+    // to `val.longAdapter` by type-name normalization of the invoke target.
+    let expr = Expression::Invoke {
+        target: "this.val$longAdapter.write".to_string(),
+        args: vec![],
+    };
+    assert_eq!(render_expression_pub(&expr), "this.val$longAdapter.write()");
+    // Capitalized (static-call) receivers still normalize nested types.
+    let expr = Expression::Invoke {
+        target: "Outer$Inner.run".to_string(),
+        args: vec![],
+    };
+    assert_eq!(render_expression_pub(&expr), "Outer.Inner.run()");
+}
+
 /// Strip package prefixes from a type name: "moscow.xenon.Xenon" → "Xenon".
 /// Generic-aware: each qualified segment inside `<...>`, after `&`/`, `/`?` etc.
 /// is shortened too, so `java.util.List<java.lang.String>` → `List<String>`
@@ -1198,11 +1215,16 @@ fn render_expression_at(expr: &Expression, indent: usize) -> String {
         }
         Expression::Invoke { target, args } => {
             let rendered_args: Vec<String> = args.iter().map(&re).collect();
-            format!(
-                "{}({})",
-                normalize_type_name(target),
-                rendered_args.join(", ")
-            )
+            // Targets are receiver expressions, not type names: only a
+            // leading capitalized (static-call) receiver is a type whose
+            // `$` nesting normalizes. Lowercase-led expressions keep their
+            // `$` (synthetic capture fields: `this.val$longAdapter.write`).
+            let display = if target.starts_with(|c: char| c.is_ascii_uppercase()) {
+                normalize_type_name(target)
+            } else {
+                target.trim_start_matches('.').to_string()
+            };
+            format!("{}({})", display, rendered_args.join(", "))
         }
         Expression::Lambda { params, body } => {
             let param_strs: Vec<String> = params
