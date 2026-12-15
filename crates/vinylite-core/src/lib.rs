@@ -275,6 +275,7 @@ pub fn build_class_decl_with_classpath(
             .collect();
         (String::new(), sup, ifaces_dotted)
     };
+    let type_params = with_undeclared_type_vars(class, type_params);
 
     let is_interface = class.access_flags & 0x0200 != 0;
     let is_annotation = is_interface && class.access_flags & 0x2000 != 0;
@@ -581,6 +582,131 @@ pub fn build_class_decl_with_classpath(
             classpath,
         ),
         inner_class_stubs,
+    }
+}
+
+fn collect_type_vars(sig: &generics::GenericSignature, out: &mut Vec<String>) {
+    match sig {
+        generics::GenericSignature::TypeVar(name) => {
+            if !out.contains(name) {
+                out.push(name.clone());
+            }
+        }
+        generics::GenericSignature::Class { args, .. } => {
+            for arg in args {
+                collect_type_vars(arg, out);
+            }
+        }
+        generics::GenericSignature::Array(inner)
+        | generics::GenericSignature::Extends(inner)
+        | generics::GenericSignature::Super(inner) => collect_type_vars(inner, out),
+        generics::GenericSignature::Wildcard | generics::GenericSignature::Primitive(_) => {}
+    }
+}
+
+/// Anonymous subclasses of parameterized types (`TypeAdapter$1 extends
+/// TypeAdapter<T>`) inherit the OUTER class's type variables without
+/// declaring any, so every bare `T` in the rendered file is unresolved
+/// ("cannot find symbol: class T"). Harvest every type variable the
+/// class Signature and member signatures use but the class does not
+/// declare (method-scoped variables excluded) and declare them bare.
+fn with_undeclared_type_vars(class: &ClassFile, type_params: String) -> String {
+    // Names already declared, from the formatted `<A, B extends X>` string.
+    let mut declared: Vec<String> = Vec::new();
+    if type_params.starts_with('<') && type_params.ends_with('>') {
+        let inner = &type_params[1..type_params.len() - 1];
+        let mut depth = 0i32;
+        let mut current = String::new();
+        let mut parts: Vec<String> = Vec::new();
+        for ch in inner.chars() {
+            match ch {
+                '<' => depth += 1,
+                '>' => depth -= 1,
+                ',' if depth == 0 => {
+                    parts.push(std::mem::take(&mut current));
+                    continue;
+                }
+                _ => {}
+            }
+            current.push(ch);
+        }
+        parts.push(current);
+        for part in parts {
+            let name = part.split_whitespace().next().unwrap_or("");
+            if !name.is_empty() {
+                declared.push(name.to_string());
+            }
+        }
+    }
+
+    let mut used: Vec<String> = Vec::new();
+    if let Some(parsed) = class
+        .signature
+        .as_deref()
+        .and_then(generics::parse_class_signature)
+    {
+        collect_type_vars(&parsed.super_class, &mut used);
+        for iface in &parsed.interfaces {
+            collect_type_vars(iface, &mut used);
+        }
+        for tp in &parsed.type_params {
+            if let Some(bound) = &tp.bound {
+                collect_type_vars(bound, &mut used);
+            }
+            for bound in &tp.interface_bounds {
+                collect_type_vars(bound, &mut used);
+            }
+        }
+    }
+    for f in &class.fields {
+        if let Some(sig) = f.signature.as_deref().and_then(generics::parse_signature) {
+            collect_type_vars(&sig, &mut used);
+        }
+    }
+    for m in &class.methods {
+        let Some(sig) = m
+            .signature
+            .as_deref()
+            .and_then(generics::parse_method_signature)
+        else {
+            continue;
+        };
+        let own: Vec<&str> = sig.type_params.iter().map(|tp| tp.name.as_str()).collect();
+        let mut found: Vec<String> = Vec::new();
+        for tp in &sig.type_params {
+            if let Some(bound) = &tp.bound {
+                collect_type_vars(bound, &mut found);
+            }
+            for bound in &tp.interface_bounds {
+                collect_type_vars(bound, &mut found);
+            }
+        }
+        for p in &sig.params {
+            collect_type_vars(p, &mut found);
+        }
+        collect_type_vars(&sig.return_type, &mut found);
+        for t in &sig.throws {
+            collect_type_vars(t, &mut found);
+        }
+        for var in found {
+            if !own.contains(&var.as_str()) && !used.contains(&var) {
+                used.push(var);
+            }
+        }
+    }
+
+    let extras: Vec<String> = used.into_iter().filter(|v| !declared.contains(v)).collect();
+    if extras.is_empty() {
+        return type_params;
+    }
+    if type_params.is_empty() {
+        format!("<{}>", extras.join(", "))
+    } else {
+        format!(
+            "{}, {}>",
+            type_params.trim_end_matches('>'),
+            extras.join(", ")
+        )
     }
 }
 
