@@ -7448,6 +7448,13 @@ pub fn lower_method_to_ast(
         statements.pop();
     }
 
+    // Inner-class constructors assign the synthetic `this$0` field before
+    // invoking `super()` in bytecode; Java requires the constructor call to
+    // be the first statement.
+    if method_name == "<init>" {
+        hoist_constructor_call(&mut statements);
+    }
+
     MethodDecl {
         name: method_name.to_string(),
         statements,
@@ -7460,6 +7467,25 @@ pub fn lower_method_to_ast(
         // Filled in by the caller (lib.rs), which owns the constant pool
         // view needed for annotation rendering.
         annotations: Vec::new(),
+    }
+}
+
+/// Java requires `super(...)`/`this(...)` to be the first statement of a
+/// constructor. Inner-class bytecode assigns the synthetic `this$0` field
+/// before calling `super()`, so move the constructor call to the front.
+fn hoist_constructor_call(statements: &mut Vec<Statement>) {
+    let pos = statements.iter().position(|s| {
+        matches!(
+            s,
+            Statement::Expression(Expression::Invoke { target, .. })
+                if target == "super" || target.starts_with("this(")
+        )
+    });
+    if let Some(pos) = pos
+        && pos > 0
+    {
+        let stmt = statements.remove(pos);
+        statements.insert(0, stmt);
     }
 }
 
@@ -8629,6 +8655,28 @@ mod tests {
         };
         assert!(!simplify_condition(&mut ne_one, &numeric));
         assert!(matches!(ne_one, Expression::Binary { .. }));
+    }
+
+    #[test]
+    fn hoists_super_call_before_this_field_assignment() {
+        // Inner-class bytecode stores `this$0` before `invokespecial <init>`;
+        // the rendered constructor must still start with `super(...)`.
+        let mut stmts = vec![
+            Statement::Assign {
+                target: "this.this$0".to_string(),
+                value: Expression::Local("this$0".to_string()),
+            },
+            Statement::Expression(Expression::Invoke {
+                target: "super".to_string(),
+                args: Vec::new(),
+            }),
+        ];
+        hoist_constructor_call(&mut stmts);
+        assert!(matches!(
+            &stmts[0],
+            Statement::Expression(Expression::Invoke { target, .. }) if target == "super"
+        ));
+        assert!(matches!(&stmts[1], Statement::Assign { .. }));
     }
 
     #[test]

@@ -217,133 +217,316 @@ fn process_jar(bytes: &[u8], output: &Option<PathBuf>, input: &Path, classpath: 
         eprintln!("warning: {failed_classes} class(es) failed and were stubbed");
     }
 
-    let mut rendered: Vec<(String, String)> = Vec::new();
+    // Group named inner classes by their outer class so they can be merged
+    // back into the enclosing type. Classes whose final name segment starts
+    // with `$` are treated as atomic top-level identifiers (`$Gson$Types`),
+    // matching `normalize_nested`; anonymous classes (`Outer$1`) stay flat.
+    let mut children: HashMap<String, Vec<String>> = HashMap::new();
+    let mut merged_away: std::collections::HashSet<String> = std::collections::HashSet::new();
     for entry in &entries {
-        let source_text = if let Some(source) = class_sources.get(&entry.name.replace(".class", ""))
-        {
-            source.clone()
-        } else if let Some(class) = &entry.class {
-            let inferred_name = class
-                .constant_pool
-                .iter()
-                .skip(1)
-                .find_map(|cp_entry| match cp_entry {
-                    vinylite_core::recovery::Recoverable::Present(
-                        vinylite_core::classfile::ConstantPoolEntry::Class { name_index },
-                    ) => get_utf8_from_pool(&class.constant_pool, *name_index),
-                    _ => None,
-                })
-                .unwrap_or_else(|| entry.name.replace('/', ".").replace(".class", ""));
-
-            let class_name = deobfuscate_name(&inferred_name);
-            format!(
-                "{}\npublic class {} {{\n    // unrecoverable class bytes, fallback rendering only\n}}",
-                vinylite_core::watermark(),
-                class_name
-            )
-        } else {
-            "// class: unrecoverable".to_string()
-        };
-
-        /// Split a JVM binary name into file-path components, honoring
-        /// `$`-nesting boundaries. A segment that *starts* with `$`
-        /// (gson's `$Gson$Types`) is a real top-level identifier, not an
-        /// enclosing type: splitting it produced `Gson/Types/...` paths
-        /// whose rewritten `package` line read `..Gson` and never compiled.
-        fn java_file_path(jvm_class_name: &str) -> String {
-            jvm_nested_components(jvm_class_name).join("/")
+        let internal = entry.name.replace(".class", "");
+        if let Some(outer) = merge_outer(&internal) {
+            children.entry(outer).or_default().push(internal.clone());
+            merged_away.insert(internal);
         }
+    }
 
-        fn jvm_nested_components(jvm_class_name: &str) -> Vec<String> {
-            let mut comps: Vec<String> = Vec::new();
-            for segment in jvm_class_name.split('/') {
-                if segment.starts_with('$') {
-                    comps.push(segment.to_string());
+    /// If `internal` is a named nested class we can merge, return its outer.
+    fn merge_outer(internal: &str) -> Option<String> {
+        let last_seg = internal.rsplit('/').next().unwrap_or(internal);
+        // `$`-led segments are atomic top-level identifiers.
+        if last_seg.starts_with('$') {
+            return None;
+        }
+        let dollar = last_seg.rfind('$')?;
+        let after = &last_seg[dollar + 1..];
+        if !after
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        {
+            return None;
+        }
+        Some(internal[..internal.len() - last_seg.len() + dollar].to_string())
+    }
+
+    /// Parent + simple name for the `InnerClasses` stub the core emits,
+    /// regardless of whether we merge the child. `$`-led outers count here
+    /// (`$Gson$Types` still declares nested stubs in its own class file).
+    fn stub_parent(internal: &str) -> Option<(String, String)> {
+        let last_seg = internal.rsplit('/').next().unwrap_or(internal);
+        let dollar = last_seg.rfind('$')?;
+        let simple = &last_seg[dollar + 1..];
+        if !simple
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        {
+            return None;
+        }
+        let outer = internal[..internal.len() - last_seg.len() + dollar].to_string();
+        Some((outer, simple.to_string()))
+    }
+
+    /// Locate the `{ ... }` that delimits the outermost type body, skipping
+    /// braces inside string/char literals and comments. Returns byte offsets
+    /// of the opening and closing brace.
+    fn find_type_body(source: &str) -> Option<(usize, usize)> {
+        let bytes = source.as_bytes();
+        let mut i = 0;
+        let mut depth = 0usize;
+        let mut current_open: Option<usize> = None;
+        let mut last_pair: Option<(usize, usize)> = None;
+        while i < bytes.len() {
+            match bytes[i] {
+                b'"' => {
+                    i = skip_string(bytes, i);
                     continue;
                 }
-                let mut current = String::new();
-                let mut chars = segment.chars().peekable();
-                while let Some(c) = chars.next() {
-                    if c == '$'
-                        && chars
-                            .peek()
-                            .is_some_and(|&next| next.is_ascii_alphabetic() || next == '_')
+                b'\'' => {
+                    i = skip_char(bytes, i);
+                    continue;
+                }
+                b'/' if i + 1 < bytes.len() && bytes[i + 1] == b'/' => {
+                    i = skip_line_comment(bytes, i);
+                    continue;
+                }
+                b'/' if i + 1 < bytes.len() && bytes[i + 1] == b'*' => {
+                    i = skip_block_comment(bytes, i);
+                    continue;
+                }
+                b'{' => {
+                    if depth == 0 {
+                        current_open = Some(i);
+                    }
+                    depth += 1;
+                }
+                b'}' => {
+                    if depth > 0 {
+                        depth -= 1;
+                    }
+                    if depth == 0
+                        && let Some(open) = current_open.take()
                     {
-                        comps.push(std::mem::take(&mut current));
-                        continue;
-                    }
-                    current.push(c);
-                }
-                if !current.is_empty() {
-                    comps.push(current);
-                }
-            }
-            comps
-        }
-
-        fn fix_nested_class_source(jvm_class_name: &str, source: &str) -> String {
-            // `$`-led components are top-level identifiers, never enclosing
-            // types: leave their package declarations and class names alone.
-            if jvm_class_name.split('/').any(|seg| seg.starts_with('$')) {
-                return source.to_string();
-            }
-
-            let has_named_nested = jvm_class_name
-                .chars()
-                .collect::<Vec<_>>()
-                .windows(2)
-                .any(|w| w[0] == '$' && (w[1].is_ascii_alphabetic() || w[1] == '_'));
-            if !has_named_nested {
-                return source.to_string();
-            }
-
-            let parts: Vec<&str> = jvm_class_name.split('$').collect();
-            if parts.len() < 2 {
-                return source.to_string();
-            }
-            let outer_chain = parts[..parts.len() - 1].join(".");
-            let outer_dotted = outer_chain.replace('/', ".");
-            let simple_name = parts.last().unwrap_or(&"");
-
-            let mut result = source.to_string();
-
-            if let Some(pkg_start) = result.find("package ") {
-                let line_end = result[pkg_start..]
-                    .find('\n')
-                    .map(|i| pkg_start + i)
-                    .unwrap_or(result.len());
-                let pkg_line = &result[pkg_start..line_end];
-                if let Some(semi) = pkg_line.find(';') {
-                    let current_pkg = pkg_line["package ".len()..semi].trim();
-                    let outer_simple = outer_chain.split('/').next_back().unwrap_or("");
-                    if !current_pkg.is_empty() && !outer_simple.is_empty() {
-                        let new_pkg = format!(
-                            "{}package {}.{};{}",
-                            &result[..pkg_start],
-                            current_pkg,
-                            outer_simple,
-                            &result[line_end..]
-                        );
-                        result = new_pkg;
+                        last_pair = Some((open, i));
                     }
                 }
+                _ => {}
             }
+            i += 1;
+        }
+        last_pair
+    }
 
-            for kind in &["class", "interface", "enum", "@interface"] {
-                let pattern = format!("{} {}.{}", kind, outer_dotted, simple_name);
-                let replacement = format!("{} {}", kind, simple_name);
-                if result.contains(&pattern) {
-                    result = result.replace(&pattern, &replacement);
-                    break;
-                }
+    fn skip_string(bytes: &[u8], start: usize) -> usize {
+        let mut i = start + 1;
+        while i < bytes.len() {
+            match bytes[i] {
+                b'\\' => i += 2,
+                b'"' => return i + 1,
+                _ => i += 1,
             }
+        }
+        i
+    }
 
-            result
+    fn skip_char(bytes: &[u8], start: usize) -> usize {
+        let mut i = start + 1;
+        while i < bytes.len() {
+            match bytes[i] {
+                b'\\' => i += 2,
+                b'\'' => return i + 1,
+                _ => i += 1,
+            }
+        }
+        i
+    }
+
+    fn skip_line_comment(bytes: &[u8], start: usize) -> usize {
+        let mut i = start + 2;
+        while i < bytes.len() && bytes[i] != b'\n' {
+            i += 1;
+        }
+        i
+    }
+
+    fn skip_block_comment(bytes: &[u8], start: usize) -> usize {
+        let mut i = start + 2;
+        while i + 1 < bytes.len() {
+            if bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                return i + 2;
+            }
+            i += 1;
+        }
+        i
+    }
+
+    /// Merge inner class bodies into the outer class source.
+    /// Each inner class becomes a nested class inside the outer class.
+    fn merge_inner_classes(outer_source: &str, inner_sources: &[String]) -> String {
+        let Some((_open, close)) = find_type_body(outer_source) else {
+            return outer_source.to_string();
+        };
+
+        let mut inner_decls = String::new();
+        for inner_source in inner_sources {
+            let Some((iopen, iclose)) = find_type_body(inner_source) else {
+                continue;
+            };
+            let decl_start = inner_source[..iopen]
+                .rfind('\n')
+                .map(|i| i + 1)
+                .unwrap_or(0);
+            let mut decl = inner_source[decl_start..iopen].trim().to_string();
+            // A nested class without a synthetic `this$0` back-reference is
+            // static; make that explicit so it can be instantiated from a
+            // static context after merging.
+            if !inner_source.contains("this$0") {
+                decl = add_static_modifier(&decl);
+            }
+            let body = &inner_source[iopen..=iclose];
+            inner_decls.push_str("\n\n    ");
+            inner_decls.push_str(&decl);
+            inner_decls.push(' ');
+            for line in body.split_inclusive('\n') {
+                inner_decls.push_str("    ");
+                inner_decls.push_str(line);
+            }
+            if !body.ends_with('\n') {
+                inner_decls.push('\n');
+            }
+        }
+        if inner_decls.is_empty() {
+            return outer_source.to_string();
         }
 
-        let java_path = java_file_path(&entry.name.replace(".class", ".java"));
-        let fixed_source = fix_nested_class_source(&entry.name.replace(".class", ""), &source_text);
-        rendered.push((java_path, fixed_source));
+        let mut result = String::with_capacity(outer_source.len() + inner_decls.len());
+        result.push_str(&outer_source[..close]);
+        result.push_str(&inner_decls);
+        result.push_str(&outer_source[close..]);
+        result
+    }
+
+    fn add_static_modifier(decl: &str) -> String {
+        if decl.split_whitespace().any(|t| t == "static") {
+            return decl.to_string();
+        }
+        // Only classes need an explicit `static`; nested interfaces and enums
+        // are implicitly static and reject an explicit modifier in some cases.
+        if let Some(pos) = decl.find("class ") {
+            let mut out = String::with_capacity(decl.len() + 7);
+            out.push_str(&decl[..pos]);
+            out.push_str("static ");
+            out.push_str(&decl[pos..]);
+            out
+        } else {
+            decl.to_string()
+        }
+    }
+
+    /// Remove the empty `kind Name {}` stubs the core emits for each entry in
+    /// the `InnerClasses` attribute now that the real body is merged in.
+    fn remove_inner_stubs(outer_source: &str, inner_names: &[&str]) -> String {
+        let mut out = String::with_capacity(outer_source.len());
+        'lines: for line in outer_source.split_inclusive('\n') {
+            let trimmed = line.trim_end();
+            for name in inner_names {
+                for kind in ["class", "interface", "enum", "@interface"] {
+                    let pat = format!("{} {} {{}}", kind, name);
+                    if trimmed.ends_with(&pat) {
+                        continue 'lines;
+                    }
+                }
+            }
+            out.push_str(line);
+        }
+        out
+    }
+
+    // Start from the raw per-class sources. Flat (`$`-named) classes keep
+    // their original package and declaration; named inner classes are merged
+    // into their enclosing type below.
+    let mut merged_sources: HashMap<String, String> = HashMap::new();
+    for entry in &entries {
+        let internal = entry.name.replace(".class", "");
+        let source_text = class_sources.get(&internal).cloned().unwrap_or_else(|| {
+            if let Some(class) = &entry.class {
+                let inferred_name = class
+                    .constant_pool
+                    .iter()
+                    .skip(1)
+                    .find_map(|cp_entry| match cp_entry {
+                        vinylite_core::recovery::Recoverable::Present(
+                            vinylite_core::classfile::ConstantPoolEntry::Class { name_index },
+                        ) => get_utf8_from_pool(&class.constant_pool, *name_index),
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| entry.name.replace('/', ".").replace(".class", ""));
+                let class_name = deobfuscate_name(&inferred_name);
+                format!(
+                    "{}\npublic class {} {{\n    // unrecoverable class bytes, fallback rendering only\n}}",
+                    vinylite_core::watermark(),
+                    class_name
+                )
+            } else {
+                "// class: unrecoverable".to_string()
+            }
+        });
+        merged_sources.insert(internal, source_text);
+    }
+
+    // Remove the empty `kind Name {}` stubs for every declared inner class,
+    // including flat `$`-led children that are emitted as their own file
+    // (otherwise the nested stub collides with the flat class).
+    let mut stub_children: HashMap<String, Vec<String>> = HashMap::new();
+    for entry in &entries {
+        let internal = entry.name.replace(".class", "");
+        if let Some((outer, simple)) = stub_parent(&internal) {
+            stub_children.entry(outer).or_default().push(simple);
+        }
+    }
+    for (outer, simples) in &stub_children {
+        if let Some(source) = merged_sources.get(outer) {
+            let names: Vec<&str> = simples.iter().map(|s| s.as_str()).collect();
+            let cleaned = remove_inner_stubs(source, &names);
+            merged_sources.insert(outer.clone(), cleaned);
+        }
+    }
+
+    // Merge deepest inner classes first so parents pick up fully merged
+    // children (e.g. `Outer$A$B` merges into `Outer$A`, then into `Outer`).
+    let mut outer_keys: Vec<String> = children
+        .keys()
+        .filter(|k| merged_sources.contains_key(*k))
+        .cloned()
+        .collect();
+    outer_keys.sort_by_key(|k| std::cmp::Reverse(k.matches('$').count()));
+    for outer in &outer_keys {
+        let Some(inners) = children.get(outer) else {
+            continue;
+        };
+        let mut source = merged_sources.get(outer).cloned().unwrap_or_default();
+        let inner_sources: Vec<String> = inners
+            .iter()
+            .filter_map(|i| merged_sources.get(i).cloned())
+            .collect();
+        source = merge_inner_classes(&source, &inner_sources);
+        merged_sources.insert(outer.clone(), source);
+    }
+
+    let mut rendered: Vec<(String, String)> = Vec::new();
+    for entry in &entries {
+        let internal = entry.name.replace(".class", "");
+        // Inner classes live inside their outer file now.
+        if merged_away.contains(&internal) {
+            continue;
+        }
+        let source_text = merged_sources
+            .get(&internal)
+            .cloned()
+            .unwrap_or_else(|| "// class: unrecoverable".to_string());
+        let java_path = entry.name.replace(".class", ".java");
+        rendered.push((java_path, source_text));
     }
 
     match output {
