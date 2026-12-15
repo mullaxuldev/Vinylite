@@ -5682,16 +5682,54 @@ fn rename_var_in_stmts(stmts: &mut [Statement], old_name: &str, new_name: &str) 
             }
             Statement::TryCatch {
                 try_body,
+                catch_var,
                 catch_body,
+                resources,
+                finally_body,
                 ..
             } => {
+                rename_var_in_stmts(resources, old_name, new_name);
                 rename_var_in_stmts(try_body, old_name, new_name);
+                if catch_var == old_name {
+                    *catch_var = new_name.to_string();
+                }
                 rename_var_in_stmts(catch_body, old_name, new_name);
+                if let Some(f) = finally_body {
+                    rename_var_in_stmts(f, old_name, new_name);
+                }
             }
             Statement::Return(Some(expr)) => rename_var_in_expr(expr, old_name, new_name),
+            Statement::Unknown(text) => {
+                *text = replace_identifier(text, old_name, new_name);
+            }
             _ => {}
         }
     }
+}
+
+/// Replace whole-identifier occurrences of `old_name` in an opaque rendered
+/// snippet (e.g. a `throw ...` that lowers to `Expression::Unknown`).
+fn replace_identifier(text: &str, old_name: &str, new_name: &str) -> String {
+    let is_ident = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
+    let bytes: Vec<char> = text.chars().collect();
+    let target: Vec<char> = old_name.chars().collect();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i..].starts_with(&target) {
+            let before_ok = i == 0 || !is_ident(bytes[i - 1]);
+            let after = i + target.len();
+            let after_ok = after >= bytes.len() || !is_ident(bytes[after]);
+            if before_ok && after_ok {
+                out.push_str(new_name);
+                i = after;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    out
 }
 
 fn rename_var_in_expr(expr: &mut Expression, old_name: &str, new_name: &str) {
@@ -5727,6 +5765,9 @@ fn rename_var_in_expr(expr: &mut Expression, old_name: &str, new_name: &str) {
             for part in parts {
                 rename_var_in_expr(part, old_name, new_name);
             }
+        }
+        Expression::Unknown(text) => {
+            *text = replace_identifier(text, old_name, new_name);
         }
         _ => {}
     }
@@ -7455,6 +7496,11 @@ pub fn lower_method_to_ast(
         hoist_constructor_call(&mut statements);
     }
 
+    // Every catch handler is lowered with the variable name `e`; nested
+    // handlers and locals named `e` therefore collide ("variable e is
+    // already defined"). Rename the offending handlers to fresh names.
+    dedupe_catch_vars(&mut statements, &param_names);
+
     MethodDecl {
         name: method_name.to_string(),
         statements,
@@ -7487,6 +7533,311 @@ fn hoist_constructor_call(statements: &mut Vec<Statement>) {
         let stmt = statements.remove(pos);
         statements.insert(0, stmt);
     }
+}
+
+/// Java forbids a `catch` variable from shadowing a local that is already
+/// in scope. The lowerer always names catch variables `e`, so nested handlers
+/// and handlers sharing a method with a local named `e` collide ("variable e
+/// is already defined"). Rename colliding handlers to fresh names.
+fn dedupe_catch_vars(stmts: &mut [Statement], params: &[String]) {
+    let mut used: std::collections::HashSet<String> = params.iter().cloned().collect();
+    collect_declared_names(stmts, &mut used);
+    let mut next = 2usize;
+    dedupe_catch_walk(stmts, &mut used, &mut next);
+}
+
+/// Collect every declared identifier (params are passed separately) so the
+/// rename target does not collide with an unrelated local.
+fn collect_declared_names(stmts: &[Statement], used: &mut std::collections::HashSet<String>) {
+    for stmt in stmts {
+        match stmt {
+            Statement::Assign { target, value } => {
+                if is_plain_local(target) {
+                    used.insert(target.clone());
+                }
+                collect_declared_names_expr(value, used);
+            }
+            Statement::VarDecl { target, value, .. } => {
+                if is_plain_local(target) {
+                    used.insert(target.clone());
+                }
+                if let Some(v) = value {
+                    collect_declared_names_expr(v, used);
+                }
+            }
+            Statement::Expression(expr) => collect_declared_names_expr(expr, used),
+            Statement::If {
+                condition,
+                then_body,
+                else_body,
+            } => {
+                collect_declared_names_expr(condition, used);
+                collect_declared_names(then_body, used);
+                if let Some(eb) = else_body {
+                    collect_declared_names(eb, used);
+                }
+            }
+            Statement::While { condition, body } => {
+                collect_declared_names_expr(condition, used);
+                collect_declared_names(body, used);
+            }
+            Statement::For {
+                init,
+                condition,
+                update,
+                body,
+            } => {
+                collect_declared_names(init, used);
+                if let Some(c) = condition {
+                    collect_declared_names_expr(c, used);
+                }
+                collect_declared_names(update, used);
+                collect_declared_names(body, used);
+            }
+            Statement::ForEach {
+                var_name,
+                collection,
+                body,
+                ..
+            } => {
+                used.insert(var_name.clone());
+                collect_declared_names_expr(collection, used);
+                collect_declared_names(body, used);
+            }
+            Statement::TryCatch {
+                try_body,
+                catch_body,
+                resources,
+                finally_body,
+                ..
+            } => {
+                collect_declared_names(resources, used);
+                collect_declared_names(try_body, used);
+                collect_declared_names(catch_body, used);
+                if let Some(f) = finally_body {
+                    collect_declared_names(f, used);
+                }
+            }
+            Statement::Synchronized { lock, body } => {
+                collect_declared_names_expr(lock, used);
+                collect_declared_names(body, used);
+            }
+            Statement::Switch { discriminant, arms } => {
+                collect_declared_names_expr(discriminant, used);
+                for arm in arms {
+                    collect_declared_names(&arm.body, used);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn collect_declared_names_expr(expr: &Expression, used: &mut std::collections::HashSet<String>) {
+    match expr {
+        Expression::FieldAccess { object, .. } => collect_declared_names_expr(object, used),
+        Expression::Binary { left, right, .. } => {
+            collect_declared_names_expr(left, used);
+            collect_declared_names_expr(right, used);
+        }
+        Expression::Unary { operand, .. } => collect_declared_names_expr(operand, used),
+        Expression::Cast { expr, .. } => collect_declared_names_expr(expr, used),
+        Expression::InstanceOf { expr, .. } => collect_declared_names_expr(expr, used),
+        Expression::New { args, .. } => {
+            for a in args {
+                collect_declared_names_expr(a, used);
+            }
+        }
+        Expression::NewArray { size, .. } => collect_declared_names_expr(size, used),
+        Expression::ArrayAccess { array, index } => {
+            collect_declared_names_expr(array, used);
+            collect_declared_names_expr(index, used);
+        }
+        Expression::Ternary {
+            condition,
+            then_expr,
+            else_expr,
+        } => {
+            collect_declared_names_expr(condition, used);
+            collect_declared_names_expr(then_expr, used);
+            collect_declared_names_expr(else_expr, used);
+        }
+        Expression::Invoke { args, .. } => {
+            for a in args {
+                collect_declared_names_expr(a, used);
+            }
+        }
+        Expression::Concat { parts, .. } => {
+            for part in parts {
+                collect_declared_names_expr(part, used);
+            }
+        }
+        Expression::Lambda { params, body } => {
+            for (_, name) in params {
+                used.insert(name.clone());
+            }
+            collect_declared_names(body, used);
+        }
+        _ => {}
+    }
+}
+
+fn dedupe_catch_walk(
+    stmts: &mut [Statement],
+    used: &mut std::collections::HashSet<String>,
+    next: &mut usize,
+) {
+    for stmt in stmts.iter_mut() {
+        match stmt {
+            Statement::Assign { value, .. } => dedupe_catch_walk_expr(value, used, next),
+            Statement::VarDecl { value, .. } => {
+                if let Some(v) = value {
+                    dedupe_catch_walk_expr(v, used, next);
+                }
+            }
+            Statement::Expression(expr) => dedupe_catch_walk_expr(expr, used, next),
+            Statement::If {
+                condition,
+                then_body,
+                else_body,
+            } => {
+                dedupe_catch_walk_expr(condition, used, next);
+                dedupe_catch_walk(then_body, used, next);
+                if let Some(eb) = else_body {
+                    dedupe_catch_walk(eb, used, next);
+                }
+            }
+            Statement::While { condition, body } => {
+                dedupe_catch_walk_expr(condition, used, next);
+                dedupe_catch_walk(body, used, next);
+            }
+            Statement::For {
+                init,
+                condition,
+                update,
+                body,
+            } => {
+                dedupe_catch_walk(init, used, next);
+                if let Some(c) = condition {
+                    dedupe_catch_walk_expr(c, used, next);
+                }
+                dedupe_catch_walk(update, used, next);
+                dedupe_catch_walk(body, used, next);
+            }
+            Statement::ForEach {
+                collection, body, ..
+            } => {
+                dedupe_catch_walk_expr(collection, used, next);
+                dedupe_catch_walk(body, used, next);
+            }
+            Statement::Synchronized { lock, body } => {
+                dedupe_catch_walk_expr(lock, used, next);
+                dedupe_catch_walk(body, used, next);
+            }
+            Statement::Switch { discriminant, arms } => {
+                dedupe_catch_walk_expr(discriminant, used, next);
+                for arm in arms {
+                    dedupe_catch_walk(&mut arm.body, used, next);
+                }
+            }
+            Statement::TryCatch {
+                try_body,
+                catch_var,
+                catch_body,
+                resources,
+                finally_body,
+                ..
+            } => {
+                if used.contains(catch_var) {
+                    let fresh = loop {
+                        let candidate = format!("e{next}");
+                        *next += 1;
+                        if !used.contains(&candidate) {
+                            break candidate;
+                        }
+                    };
+                    let old = catch_var.clone();
+                    // Also rewrites nested handler declarations so outer and
+                    // inner blocks stay consistent.
+                    rename_var_in_stmts(catch_body, &old, &fresh);
+                    *catch_var = fresh.clone();
+                    used.insert(fresh);
+                } else {
+                    used.insert(catch_var.clone());
+                }
+                dedupe_catch_walk(resources, used, next);
+                dedupe_catch_walk(try_body, used, next);
+                dedupe_catch_walk(catch_body, used, next);
+                if let Some(f) = finally_body {
+                    dedupe_catch_walk(f, used, next);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn dedupe_catch_walk_expr(
+    expr: &mut Expression,
+    used: &mut std::collections::HashSet<String>,
+    next: &mut usize,
+) {
+    match expr {
+        Expression::FieldAccess { object, .. } => dedupe_catch_walk_expr(object, used, next),
+        Expression::Binary { left, right, .. } => {
+            dedupe_catch_walk_expr(left, used, next);
+            dedupe_catch_walk_expr(right, used, next);
+        }
+        Expression::Unary { operand, .. } => dedupe_catch_walk_expr(operand, used, next),
+        Expression::Cast { expr, .. } => dedupe_catch_walk_expr(expr, used, next),
+        Expression::InstanceOf { expr, .. } => dedupe_catch_walk_expr(expr, used, next),
+        Expression::New { args, .. } => {
+            for a in args {
+                dedupe_catch_walk_expr(a, used, next);
+            }
+        }
+        Expression::NewArray { size, .. } => dedupe_catch_walk_expr(size, used, next),
+        Expression::ArrayAccess { array, index } => {
+            dedupe_catch_walk_expr(array, used, next);
+            dedupe_catch_walk_expr(index, used, next);
+        }
+        Expression::Ternary {
+            condition,
+            then_expr,
+            else_expr,
+        } => {
+            dedupe_catch_walk_expr(condition, used, next);
+            dedupe_catch_walk_expr(then_expr, used, next);
+            dedupe_catch_walk_expr(else_expr, used, next);
+        }
+        Expression::Invoke { args, .. } => {
+            for a in args {
+                dedupe_catch_walk_expr(a, used, next);
+            }
+        }
+        Expression::Concat { parts, .. } => {
+            for part in parts {
+                dedupe_catch_walk_expr(part, used, next);
+            }
+        }
+        Expression::Lambda { body, .. } => dedupe_catch_walk(body, used, next),
+        _ => {}
+    }
+}
+
+/// True for a bare local-variable identifier (`e`, not `this.e`, `e.f`,
+/// `e[0]`).
+fn is_plain_local(name: &str) -> bool {
+    !name.is_empty()
+        && name != "this"
+        && !name.contains('.')
+        && !name.contains('[')
+        && !name.contains('(')
+        && !name.starts_with('$')
+        && name
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
 }
 
 fn local_display_name(expr: &Expression) -> String {
@@ -8677,6 +9028,50 @@ mod tests {
             Statement::Expression(Expression::Invoke { target, .. }) if target == "super"
         ));
         assert!(matches!(&stmts[1], Statement::Assign { .. }));
+    }
+
+    #[test]
+    fn renames_catch_var_that_collides_with_a_local() {
+        // `JsonTreeWriter e;` plus `catch (IOException e)` is illegal Java:
+        // the handler variable must be renamed and its references updated.
+        let mut stmts = vec![
+            Statement::VarDecl {
+                target: "e".to_string(),
+                var_type: Some("JsonTreeWriter".to_string()),
+                value: Some(Expression::New {
+                    class: "JsonTreeWriter".to_string(),
+                    args: Vec::new(),
+                }),
+            },
+            Statement::TryCatch {
+                try_body: vec![Statement::Expression(Expression::Invoke {
+                    target: "e".to_string(),
+                    args: Vec::new(),
+                })],
+                catch_type: "IOException".to_string(),
+                catch_var: "e".to_string(),
+                catch_body: vec![Statement::Expression(Expression::Invoke {
+                    target: "e".to_string(),
+                    args: Vec::new(),
+                })],
+                resources: Vec::new(),
+                finally_body: None,
+            },
+        ];
+        dedupe_catch_vars(&mut stmts, &[]);
+        let Statement::TryCatch {
+            catch_var,
+            catch_body,
+            ..
+        } = &stmts[1]
+        else {
+            panic!("expected TryCatch");
+        };
+        assert_eq!(catch_var, "e2");
+        assert!(matches!(
+            &catch_body[0],
+            Statement::Expression(Expression::Invoke { target, .. }) if target == "e2"
+        ));
     }
 
     #[test]
