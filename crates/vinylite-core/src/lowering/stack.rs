@@ -45,7 +45,7 @@ pub(crate) struct StackMachine<'a> {
     pub(crate) dead_end: std::collections::HashSet<usize>,
     pub(crate) sandbox: Vec<Vec<StackValue>>,
     pub(crate) bootstrap_methods: Vec<crate::classfile::BootstrapMethodInfo>,
-    pub(crate) lambda_bodies: HashMap<String, Vec<Statement>>,
+    pub(crate) lambda_bodies: LambdaBodies,
     /// Offsets of exception handler entries. A store there is the handler's
     /// implicit `astore` of the caught exception: it takes the catch
     /// variable's name and emits no statement.
@@ -60,7 +60,7 @@ impl<'a> StackMachine<'a> {
         max_locals: usize,
         is_static: bool,
         bootstrap_methods: Vec<crate::classfile::BootstrapMethodInfo>,
-        lambda_bodies: HashMap<String, Vec<Statement>>,
+        lambda_bodies: LambdaBodies,
         dead_start: std::collections::HashSet<usize>,
         dead_end: std::collections::HashSet<usize>,
         handler_pcs: std::collections::HashSet<usize>,
@@ -208,8 +208,21 @@ impl<'a> StackMachine<'a> {
     }
 
     /// Find a synthetic lambda method body by class and method name
-    fn find_lambda_body(&self, _class: &str, method_name: &str) -> Option<Vec<Statement>> {
+    fn find_lambda_body(&self, _class: &str, method_name: &str) -> Option<LambdaBody> {
         self.lambda_bodies.get(method_name).cloned()
+    }
+
+    /// SAM parameter types from the LambdaMetafactory bootstrap argument
+    /// (`bm_args[0]`, a MethodType handle), when resolvable.
+    fn sam_param_types(&self, bm_args: &[u16]) -> Option<Vec<String>> {
+        let mt_idx = *bm_args.first()?;
+        match self.pool.get(mt_idx as usize) {
+            Some(Recoverable::Present(ConstantPoolEntry::MethodType { descriptor_index })) => {
+                let desc = cp_utf8(self.pool, *descriptor_index);
+                Some(parse_descriptor(&desc).0)
+            }
+            _ => None,
+        }
     }
 
     /// Handle invokedynamic instruction — detect LambdaMetafactory and create Lambda expression
@@ -257,34 +270,37 @@ impl<'a> StackMachine<'a> {
                         let impl_handle_idx = bm_args[1];
                         if let Some(impl_method) = self.resolve_method_handle(impl_handle_idx) {
                             let lambda_body = self.find_lambda_body(&impl_method.0, &impl_method.1);
-                            if let Some(body) = lambda_body {
-                                let _args = self.pop_n(param_count);
-                                let mut body_locals = Vec::new();
-                                collect_locals_in_stmts(&body, &mut body_locals);
-
-                                let (param_types, _) = parse_descriptor(desc);
-                                let lambda_param_types = if param_types.len() >= param_count {
-                                    param_types[param_count..].to_vec()
-                                } else {
-                                    vec![]
-                                };
-                                let all_params: Vec<(String, String)> = lambda_param_types
-                                    .into_iter()
-                                    .enumerate()
-                                    .map(|(i, ty)| {
-                                        let name = body_locals
-                                            .get(i)
-                                            .cloned()
-                                            .unwrap_or_else(|| format!("arg{i}"));
-                                        (ty, name)
-                                    })
-                                    .collect();
-                                // Filter out captured `this` parameter (first param matching enclosing class)
-                                let this_dot = self.this_class.replace('/', ".");
-                                let params: Vec<(String, String)> = all_params
-                                    .into_iter()
-                                    .filter(|(ty, _)| ty != &this_dot)
-                                    .collect();
+                            if let Some((impl_params, body)) = lambda_body {
+                                let _captures = self.pop_n(param_count);
+                                // Impl params are (captures..., SAM params...);
+                                // the indy descriptor lists only captures.
+                                // SAM arity comes from the bootstrap
+                                // samMethodType when resolvable.
+                                let sam_types = self.sam_param_types(&bm_args);
+                                let sam_count = sam_types.as_ref().map_or_else(
+                                    || impl_params.len().saturating_sub(param_count),
+                                    Vec::len,
+                                );
+                                let mut params: Vec<(String, String)> =
+                                    impl_params.into_iter().skip(param_count).collect();
+                                if params.len() > sam_count {
+                                    params.drain(..params.len() - sam_count);
+                                }
+                                while params.len() < sam_count {
+                                    let i = params.len();
+                                    let ty = sam_types
+                                        .as_ref()
+                                        .and_then(|t| t.get(i).cloned())
+                                        .unwrap_or_else(|| "java.lang.Object".to_string());
+                                    params.push((ty, format!("arg{i}")));
+                                }
+                                if let Some(types) = &sam_types {
+                                    for (i, p) in params.iter_mut().enumerate() {
+                                        if let Some(ty) = types.get(i) {
+                                            p.0 = ty.clone();
+                                        }
+                                    }
+                                }
                                 self.push(Expression::Lambda { params, body });
                                 return;
                             } else {
@@ -297,27 +313,41 @@ impl<'a> StackMachine<'a> {
                                     } else {
                                         class_display.clone()
                                     };
+                                // SAM params are the lambda's own parameters;
+                                // captures precede them in the impl call.
+                                let sam_types = self.sam_param_types(&bm_args).unwrap_or_default();
+                                let params: Vec<(String, String)> = sam_types
+                                    .iter()
+                                    .enumerate()
+                                    .map(|(i, ty)| (ty.clone(), format!("arg{i}")))
+                                    .collect();
+                                let param_locals: Vec<Expression> = params
+                                    .iter()
+                                    .map(|(_, n)| Expression::Local(n.clone()))
+                                    .collect();
                                 let stmt = if impl_method.1 == "<init>" {
                                     Statement::Return(Some(Expression::New {
                                         class: class_display,
-                                        args: vec![],
+                                        args: param_locals,
                                     }))
                                 } else {
+                                    let mut call_args: Vec<Expression> = args
+                                        .into_iter()
+                                        .skip(if target == "this" { 1 } else { 0 })
+                                        .collect();
+                                    call_args.extend(param_locals);
                                     let invoke = Expression::Invoke {
                                         target: if target == "this" || target.is_empty() {
                                             impl_method.1.clone()
                                         } else {
                                             format!("{}.{}", target, impl_method.1)
                                         },
-                                        args: args
-                                            .into_iter()
-                                            .skip(if target == "this" { 1 } else { 0 })
-                                            .collect(),
+                                        args: call_args,
                                     };
                                     Statement::Expression(invoke)
                                 };
                                 self.push(Expression::Lambda {
-                                    params: vec![],
+                                    params,
                                     body: vec![stmt],
                                 });
                                 return;

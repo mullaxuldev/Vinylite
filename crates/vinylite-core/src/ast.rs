@@ -1242,10 +1242,11 @@ fn render_expression_at(expr: &Expression, indent: usize) -> String {
             format!("{}({})", display, rendered_args.join(", "))
         }
         Expression::Lambda { params, body } => {
-            let param_strs: Vec<String> = params
-                .iter()
-                .map(|(ty, name)| format!("{} {}", short_type(ty), name))
-                .collect();
+            // Untyped parameters: javac infers them from the target SAM
+            // type. Explicit types reconstructed from erased descriptors
+            // routinely mismatch the SAM's parameterized types
+            // ("incompatible parameter types in lambda expression").
+            let param_strs: Vec<String> = params.iter().map(|(_, name)| name.clone()).collect();
             let param_list = param_strs.join(", ");
             let inner_indent = indent + 1;
             let pad = "    ".repeat(indent);

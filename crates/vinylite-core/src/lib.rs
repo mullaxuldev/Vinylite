@@ -304,9 +304,10 @@ pub fn build_class_decl_with_classpath(
         .filter_map(|f| get_utf8_from_pool(&class.constant_pool, f.name_index))
         .collect();
 
-    // Multi-pass: collect lambda bodies until stable (handles nested lambdas)
-    let mut lambda_bodies: std::collections::HashMap<String, Vec<crate::ast::Statement>> =
-        std::collections::HashMap::new();
+    // Multi-pass: collect lambda bodies until stable (handles nested lambdas).
+    // Params travel with the body: the invokedynamic site only knows capture
+    // counts, so SAM parameter names/types must come from the impl method.
+    let mut lambda_bodies: crate::lowering::LambdaBodies = std::collections::HashMap::new();
     let mut all_method_decls: Vec<crate::ast::MethodDecl> = Vec::new();
 
     // Repeatedly lower lambda methods until bodies stabilize (handles nested lambdas)
@@ -354,12 +355,21 @@ pub fn build_class_decl_with_classpath(
                 }
             };
 
-            if !method_decl.statements.is_empty() {
-                let new_body = method_decl.statements.clone();
-                let old = lambda_bodies.insert(method_name.clone(), new_body.clone());
-                if old.as_ref() != Some(&new_body) {
-                    changed = true;
-                }
+            // Insert unconditionally: empty bodies are real lambdas
+            // (`() -> {}` compiles to an empty synthetic method); skipping
+            // them sent the indy handler down the call-the-synthetic path.
+            let entry = (
+                method_decl
+                    .param_types
+                    .iter()
+                    .cloned()
+                    .zip(method_decl.param_names.iter().cloned())
+                    .collect::<Vec<_>>(),
+                method_decl.statements.clone(),
+            );
+            let old = lambda_bodies.insert(method_name.clone(), entry.clone());
+            if old.as_ref() != Some(&entry) {
+                changed = true;
             }
         }
         if !changed {

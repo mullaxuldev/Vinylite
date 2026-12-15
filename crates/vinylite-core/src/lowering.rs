@@ -14,6 +14,13 @@ use std::collections::HashMap;
 
 type Pool = [Recoverable<ConstantPoolEntry>];
 
+/// One synthetic lambda: impl parameters `(type, name)` (captures
+/// first, then SAM parameters) plus the lowered statements.
+pub type LambdaBody = (Vec<(String, String)>, Vec<Statement>);
+
+/// Synthetic lambda bodies keyed by method name.
+pub type LambdaBodies = HashMap<String, LambdaBody>;
+
 mod conditions;
 mod control;
 mod expr;
@@ -50,7 +57,7 @@ pub fn lower_method_to_ast(
     this_class: &str,
     access_flags: u16,
     bootstrap_methods: &[crate::classfile::BootstrapMethodInfo],
-    lambda_bodies: &HashMap<String, Vec<Statement>>,
+    lambda_bodies: &LambdaBodies,
     known_fields: &std::collections::HashSet<String>,
 ) -> MethodDecl {
     let (type_params, params, return_type) =
