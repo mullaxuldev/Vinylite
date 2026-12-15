@@ -157,13 +157,17 @@ Measured where recovery-first matters, not just on clean libraries:
   (no silent overwrites), 0 panics, `synchronized` 7 vs 10,
   `@Override` 205 vs 284 (the rest needs JDK supertypes on the
   classpath).
-- **Recompilability** (whole-output `javac`, errors): commons-lang3
-  **4** vs CFR's 198; commons-io **2** vs 110; gson **333** vs CFR's
-  16 (gson figure from `bench/bench.bat`, see `bench/README.md`).
-  Gson's remaining errors are dominated by slot-reuse local typing
-  (one bytecode slot rendered with a single name/type across
-  incompatible uses), generic conversions on raw instantiations of
-  anonymous subclasses, and try/catch restructuring leftovers.
+- **Recompilability** (whole-output `javac`, errors; same harness for
+  both tools, see `bench/README.md`): gson **333** vs CFR's 16;
+  commons-lang3 **1221** vs CFR's 198; commons-io **1258** vs CFR's
+  110. CFR is ahead across the board today. Vinylite's remaining
+  errors are dominated by slot-reuse local typing (one bytecode slot
+  rendered with a single name/type across incompatible uses),
+  generic conversions on raw instantiations of anonymous subclasses,
+  lambda parameter typing, enum-constant constructor arguments, and
+  try/catch restructuring leftovers. (Earlier "4" and "2" figures
+  for lang3/io measured with a broken `module-info.java` in the set
+  were the javac early-bail artifact described below — retracted.)
   Output is deterministic: two runs are byte-identical
   (`bench/diffruns.bat`). Methodology note:
   `module-info.class` is skipped (like CFR) because even a broken
