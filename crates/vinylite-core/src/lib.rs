@@ -512,7 +512,16 @@ pub fn build_class_decl_with_classpath(
     const HIDDEN_METHOD_FLAGS: u16 = 0x0040 | 0x1000; // BRIDGE | SYNTHETIC
     let methods: Vec<_> = all_method_decls
         .into_iter()
-        .filter(|m| !m.name.starts_with("lambda$") && m.access_flags & HIDDEN_METHOD_FLAGS == 0)
+        .filter(|m| {
+            !m.name.starts_with("lambda$")
+                && (m.access_flags & HIDDEN_METHOD_FLAGS == 0
+                    // Synthetic accessors (`access$000`) are called by name
+                    // from nested classes; hiding them leaves dangling
+                    // references. Their bodies are plain delegates and
+                    // render like ordinary methods.
+                    || (m.name.starts_with("access$")
+                        && m.access_flags & 0x0040 == 0))
+        })
         .collect();
 
     // Collect enum constants from static field initializers
