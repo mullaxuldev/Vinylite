@@ -75,6 +75,50 @@ pub fn decompile_class_with_classpath(bytes: &[u8], classpath: &mut Classpath) -
     }
 }
 
+/// True when an annotation type can be honored by a recompilation of the
+/// rendered source: `java.lang` implicits and other `java.*` types come
+/// from the JDK, same-package types resolve through the package, and
+/// anything else must be present in the indexed classpath. Compile-only
+/// annotations that were never shipped (e.g. Error Prone's
+/// `@CanIgnoreReturnValue`) fail every check and are dropped instead of
+/// rendering as unresolvable imports. With no classpath indexed, keep
+/// everything (single-class mode has no evidence either way).
+fn annotation_type_resolvable(
+    type_name: &str,
+    this_pkg: Option<&str>,
+    classpath: Option<&mut Classpath>,
+) -> bool {
+    let dotted = normalize_nested(type_name);
+    if is_java_lang_implicit(&dotted) || dotted.starts_with("java.") {
+        return true;
+    }
+    if let Some(pkg) = this_pkg
+        && dotted.len() > pkg.len()
+        && dotted.starts_with(pkg)
+        && dotted[pkg.len()..].starts_with('.')
+    {
+        return true;
+    }
+    let Some(cp) = classpath else {
+        return true;
+    };
+    if cp.is_empty() {
+        return true;
+    }
+    let segments: Vec<&str> = dotted.split('.').collect();
+    if cp.contains(&segments.join("/")) {
+        return true;
+    }
+    // Nested type: package segments slash-joined, class segments $-joined.
+    for k in 1..segments.len() {
+        let internal = format!("{}${}", segments[..k].join("/"), segments[k..].join("$"));
+        if cp.contains(&internal) {
+            return true;
+        }
+    }
+    false
+}
+
 /// Short-rendered annotation strings for a method: bytecode annotations
 /// first, then `@Deprecated` (flag or attribute), then `@Override` — for the
 /// five `java.lang.Object` methods (provable without a hierarchy) or any
@@ -84,11 +128,14 @@ fn rendered_method_annotations(
     method_name: &str,
     descriptor: &str,
     class_internal_name: &str,
+    this_pkg: Option<&str>,
     classpath: Option<&mut Classpath>,
 ) -> Vec<String> {
+    let mut classpath = classpath;
     let mut out: Vec<String> = method
         .annotations
         .iter()
+        .filter(|a| annotation_type_resolvable(&a.type_name, this_pkg, classpath.as_deref_mut()))
         .map(|a| a.render_short())
         .collect();
     if method.deprecated
@@ -162,8 +209,15 @@ fn is_object_override(
 fn rendered_member_annotations(
     annotations: &[crate::classfile::Annotation],
     deprecated: bool,
+    this_pkg: Option<&str>,
+    classpath: Option<&mut Classpath>,
 ) -> Vec<String> {
-    let mut out: Vec<String> = annotations.iter().map(|a| a.render_short()).collect();
+    let mut classpath = classpath;
+    let mut out: Vec<String> = annotations
+        .iter()
+        .filter(|a| annotation_type_resolvable(&a.type_name, this_pkg, classpath.as_deref_mut()))
+        .map(|a| a.render_short())
+        .collect();
     if deprecated
         && !annotations
             .iter()
@@ -395,6 +449,7 @@ pub fn build_class_decl_with_classpath(
                     &method_name,
                     &descriptor,
                     &class_name,
+                    package.as_deref(),
                     classpath.as_deref_mut(),
                 ),
             }
@@ -434,6 +489,7 @@ pub fn build_class_decl_with_classpath(
                 &get_method_name(class, method),
                 &descriptor,
                 &class_name,
+                package.as_deref(),
                 classpath.as_deref_mut(),
             );
         }
@@ -458,25 +514,27 @@ pub fn build_class_decl_with_classpath(
     };
 
     // Collect fields (prefer generic Signatures, e.g. `List<String>`)
-    let fields = class
-        .fields
-        .iter()
-        .map(|f| {
-            let name = get_utf8_from_pool(&class.constant_pool, f.name_index)
-                .unwrap_or_else(|| format!("field#{}", f.name_index));
-            let descriptor = get_utf8_from_pool(&class.constant_pool, f.descriptor_index)
-                .unwrap_or_else(|| "Ljava/lang/Object;".to_string());
-            let field_type = generics::generic_field_type(&descriptor, f.signature.as_deref());
-            let initial_value = static_inits.get(&name).cloned();
-            ast::FieldDecl {
-                name,
-                field_type,
-                access_flags: f.access_flags,
-                initial_value,
-                annotations: rendered_member_annotations(&f.annotations, f.deprecated),
-            }
-        })
-        .collect();
+    let mut fields = Vec::new();
+    for f in &class.fields {
+        let name = get_utf8_from_pool(&class.constant_pool, f.name_index)
+            .unwrap_or_else(|| format!("field#{}", f.name_index));
+        let descriptor = get_utf8_from_pool(&class.constant_pool, f.descriptor_index)
+            .unwrap_or_else(|| "Ljava/lang/Object;".to_string());
+        let field_type = generics::generic_field_type(&descriptor, f.signature.as_deref());
+        let initial_value = static_inits.get(&name).cloned();
+        fields.push(ast::FieldDecl {
+            name,
+            field_type,
+            access_flags: f.access_flags,
+            initial_value,
+            annotations: rendered_member_annotations(
+                &f.annotations,
+                f.deprecated,
+                package.as_deref(),
+                classpath.as_deref_mut(),
+            ),
+        });
+    }
 
     // Re-collect referenced classes for imports now that fields/methods/classes are fully populated
     let imports = collect_imports(class, &class_name);
@@ -504,7 +562,7 @@ pub fn build_class_decl_with_classpath(
 
     ClassDecl {
         name: simple_name,
-        package,
+        package: package.clone(),
         imports,
         fields,
         methods,
@@ -516,7 +574,12 @@ pub fn build_class_decl_with_classpath(
         is_interface,
         is_annotation,
         enum_constants,
-        annotations: rendered_member_annotations(&class.annotations, class.deprecated),
+        annotations: rendered_member_annotations(
+            &class.annotations,
+            class.deprecated,
+            package.as_deref(),
+            classpath,
+        ),
         inner_class_stubs,
     }
 }
@@ -703,19 +766,87 @@ fn collect_imports(class: &ClassFile, this_class: &str) -> Vec<String> {
     }
     for dotted in annotation_types {
         let dotted = normalize_nested(&dotted);
-        let outer = dotted.split('.').next().unwrap_or(&dotted).to_string();
-        if outer != this_dot
-            && !is_java_lang_implicit(&outer)
-            && Some(outer.as_str()) != this_pkg
-            && outer.contains('.')
+        if dotted != this_dot
+            && !is_java_lang_implicit(&dotted)
+            && Some(dotted.as_str()) != this_pkg
+            && dotted.contains('.')
         {
-            imports.push(outer);
+            imports.push(dotted);
         }
     }
 
+    // Two single-type imports may share a simple name (java.sql.Date vs
+    // java.util.Date): every bare use then becomes ambiguous. Keep one:
+    // a same-package candidate needs no import at all (the short name
+    // resolves through the package), otherwise prefer the type named by
+    // the class Signature, then by this class's own member descriptors,
+    // then alphabetically for determinism.
+    let mut priority_types: Vec<String> = Vec::new();
+    if let Some(sig) = class.signature.as_deref() {
+        scan_desc(sig, &mut priority_types);
+    }
+    let sig_types: std::collections::HashSet<String> = priority_types.iter().cloned().collect();
+    let mut member_types: Vec<String> = Vec::new();
+    for f in &class.fields {
+        if let Some(desc) = get_utf8_from_pool(&class.constant_pool, f.descriptor_index) {
+            scan_desc(&desc, &mut member_types);
+        }
+        if let Some(sig) = f.signature.as_deref() {
+            scan_desc(sig, &mut member_types);
+        }
+    }
+    for m in &class.methods {
+        if let Some(desc) = get_utf8_from_pool(&class.constant_pool, m.descriptor_index) {
+            scan_desc(&desc, &mut member_types);
+        }
+        if let Some(sig) = m.signature.as_deref() {
+            scan_desc(sig, &mut member_types);
+        }
+    }
+    let member_types: std::collections::HashSet<String> = member_types.into_iter().collect();
+
     imports.sort();
     imports.dedup();
-    imports
+    let mut by_simple: std::collections::HashMap<String, Vec<String>> =
+        std::collections::HashMap::new();
+    for imp in &imports {
+        let simple = imp.rsplit('.').next().unwrap_or(imp).to_string();
+        by_simple.entry(simple).or_default().push(imp.clone());
+    }
+    let mut disambiguated: Vec<String> = Vec::new();
+    for (simple, candidates) in &by_simple {
+        if candidates.len() == 1 {
+            disambiguated.push(candidates[0].clone());
+            continue;
+        }
+        let pkg_of = |dotted: &str| match dotted.rfind('.') {
+            Some(pos) => dotted[..pos].to_string(),
+            None => String::new(),
+        };
+        if candidates
+            .iter()
+            .any(|c| Some(pkg_of(c).as_str()) == this_pkg)
+        {
+            continue;
+        }
+        let pick = candidates
+            .iter()
+            .filter(|c| sig_types.contains(*c))
+            .min()
+            .or_else(|| {
+                candidates
+                    .iter()
+                    .filter(|c| member_types.contains(*c))
+                    .min()
+            })
+            .or_else(|| candidates.iter().min());
+        if let Some(chosen) = pick {
+            disambiguated.push(chosen.clone());
+        }
+        let _ = simple;
+    }
+    disambiguated.sort();
+    disambiguated
 }
 
 pub fn get_class_name(class: &ClassFile) -> Option<String> {

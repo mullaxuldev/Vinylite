@@ -113,6 +113,17 @@ impl Classpath {
         self.memory.insert(archive_path, bytes);
     }
 
+    /// True when no dirs, archives, or in-memory classes were indexed.
+    pub fn is_empty(&self) -> bool {
+        self.dirs.is_empty() && self.archives.is_empty() && self.memory.is_empty()
+    }
+
+    /// True when a class with this internal name (`com/foo/Outer$Inner`)
+    /// is present in any indexed source.
+    pub fn contains(&mut self, internal_name: &str) -> bool {
+        self.header(internal_name).is_some()
+    }
+
     fn raw_bytes(&self, internal_name: &str) -> Option<Vec<u8>> {
         let archive_path = format!("{internal_name}.class");
         if let Some(bytes) = self.memory.get(&archive_path) {
