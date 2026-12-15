@@ -358,6 +358,10 @@ pub fn lower_method_to_ast(
     hoist_out_of_scope_decls(&mut statements, &reserved, &lvt_types);
     split_incompatible_local_reuse(&mut statements, &reserved);
 
+    // Type attribution may have typed a local boolean/char while its
+    // initializer is still an int literal (`boolean found = 0;`).
+    coerce_literal_assigns(&mut statements, &param_names, &params);
+
     // Protectors stub method bodies with raw int constants (`iconst_0;
     // ireturn` in a ()Z method verifies on JVM but is not valid Java).
     // Coerce 0/1 return literals — including ternary arms — to false/true

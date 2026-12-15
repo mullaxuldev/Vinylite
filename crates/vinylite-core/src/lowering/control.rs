@@ -576,7 +576,12 @@ pub(crate) fn is_boolean_shaped(
         } => is_boolean_shaped(operand, numeric_locals),
         Expression::InstanceOf { .. } => true,
         Expression::Local(name) => !numeric_locals.contains(name),
-        Expression::Invoke { .. } | Expression::FieldAccess { .. } => true,
+        // `.length()`/`.size()` calls and array `.length` are int-valued:
+        // `x != 0` against them is a real comparison, not boolean residue.
+        Expression::Invoke { target, .. } => {
+            !matches!(target.rsplit('.').next(), Some("length" | "size"))
+        }
+        Expression::FieldAccess { field, .. } => field != "length",
         _ => false,
     }
 }

@@ -331,7 +331,7 @@ impl<'a> StackMachine<'a> {
         // Fallback: treat as regular invoke
         let mut args = self.pop_n(param_count);
         let (params, _) = parse_descriptor(desc);
-        cast_boolean_args(&mut args, &params);
+        coerce_literal_args(&mut args, &params);
         if desc.ends_with(")V") {
             let invoke = Expression::Invoke {
                 target: if short.is_empty() {
@@ -451,7 +451,7 @@ impl<'a> StackMachine<'a> {
     ) -> Option<Expression> {
         let mut args = self.pop_n(param_count);
         let (params, _) = parse_descriptor(desc);
-        cast_boolean_args(&mut args, &params);
+        coerce_literal_args(&mut args, &params);
 
         let mut parts: Vec<Expression> = Vec::new();
         if bm_method == "makeConcatWithConstants" {
@@ -867,6 +867,11 @@ impl<'a> StackMachine<'a> {
                                 receiver = self.pop();
                             }
 
+                            // Literal args to boolean/char constructor params
+                            // arrive as ints (`new FormattingStyle("", "", 0)`).
+                            let (params, _) = parse_descriptor(&desc);
+                            coerce_literal_args(&mut args, &params);
+
                             match &receiver {
                                 Expression::This => {
                                     // Real super() call from inside constructor
@@ -894,7 +899,7 @@ impl<'a> StackMachine<'a> {
                             // invokestatic
                             let mut args = self.pop_n(param_count);
                             let (params, _) = parse_descriptor(&desc);
-                            cast_boolean_args(&mut args, &params);
+                            coerce_literal_args(&mut args, &params);
                             let invoke = Expression::Invoke {
                                 target: format!("{short}.{method}"),
                                 args,
@@ -909,7 +914,7 @@ impl<'a> StackMachine<'a> {
                             // invokevirtual / invokeinterface / invokespecial (non-init)
                             let mut args = self.pop_n(param_count);
                             let (params, _) = parse_descriptor(&desc);
-                            cast_boolean_args(&mut args, &params);
+                            coerce_literal_args(&mut args, &params);
                             let mut receiver = self.pop();
 
                             // Fix for MethodRef or Lambda being popped as receiver instead of argument

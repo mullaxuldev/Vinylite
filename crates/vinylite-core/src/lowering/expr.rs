@@ -354,10 +354,23 @@ pub(crate) fn render_expr_at(expr: &Expression, indent: usize) -> String {
     crate::ast::render_expression_at_pub(expr, indent)
 }
 
-pub(crate) fn cast_boolean_args(args: &mut [Expression], param_types: &[String]) {
+/// Coerce literal arguments to the parameter types javac encoded them
+/// from: `0`/`1` to `false`/`true` for boolean params, int constants to
+/// `(char) N` for char params (source char literals compile to bipush).
+pub(crate) fn coerce_literal_args(args: &mut [Expression], param_types: &[String]) {
     for (arg, ty) in args.iter_mut().zip(param_types.iter()) {
-        if ty == "boolean" {
-            coerce_bool_literal_in_place(arg);
+        match ty.as_str() {
+            "boolean" => coerce_bool_literal_in_place(arg),
+            "char" => {
+                if let Expression::ConstInt(v) = arg {
+                    let v = *v;
+                    *arg = Expression::Cast {
+                        target_type: "char".to_string(),
+                        expr: Box::new(Expression::ConstInt(v)),
+                    };
+                }
+            }
+            _ => {}
         }
     }
 }
@@ -385,6 +398,204 @@ pub(crate) fn coerce_bool_literal_in_place(arg: &mut Expression) {
         } else {
             "true".to_string()
         });
+    }
+}
+
+fn coerce_literal_for_type(value: &mut Expression, ty: &str) {
+    match ty {
+        "boolean" => coerce_bool_literal_in_place(value),
+        "char" => {
+            if let Expression::ConstInt(v) = value {
+                let v = *v;
+                *value = Expression::Cast {
+                    target_type: "char".to_string(),
+                    expr: Box::new(Expression::ConstInt(v)),
+                };
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Coerce int-literal initializers/assignments to boolean- or
+/// char-typed locals (`boolean found = 0;` after type attribution).
+/// Scope-naive like the other naming passes: declaration types are
+/// tracked in walk order.
+pub(crate) fn coerce_literal_assigns(
+    stmts: &mut [Statement],
+    param_names: &[String],
+    param_types: &[String],
+) {
+    let mut declared: HashMap<String, String> = param_names
+        .iter()
+        .cloned()
+        .zip(param_types.iter().cloned())
+        .collect();
+    coerce_literal_assigns_walk(stmts, &mut declared);
+}
+
+fn coerce_literal_assigns_walk(stmts: &mut [Statement], declared: &mut HashMap<String, String>) {
+    for stmt in stmts {
+        match stmt {
+            Statement::VarDecl {
+                target,
+                var_type,
+                value,
+            } => {
+                if let Some(ty) = var_type.clone() {
+                    declared.insert(target.clone(), ty.clone());
+                    if let Some(v) = value {
+                        coerce_literal_for_type(v, &ty);
+                        coerce_literal_assigns_expr(v, declared);
+                    }
+                }
+            }
+            Statement::Assign { target, value } => {
+                if !target.contains('.')
+                    && let Some(ty) = declared.get(target).cloned()
+                {
+                    coerce_literal_for_type(value, &ty);
+                }
+                coerce_literal_assigns_expr(value, declared);
+            }
+            Statement::Expression(expr) => coerce_literal_assigns_expr(expr, declared),
+            Statement::If {
+                condition,
+                then_body,
+                else_body,
+            } => {
+                coerce_literal_assigns_expr(condition, declared);
+                coerce_literal_assigns_walk(then_body, declared);
+                if let Some(eb) = else_body {
+                    coerce_literal_assigns_walk(eb, declared);
+                }
+            }
+            Statement::While { condition, body } => {
+                coerce_literal_assigns_expr(condition, declared);
+                coerce_literal_assigns_walk(body, declared);
+            }
+            Statement::For {
+                init,
+                condition,
+                update,
+                body,
+            } => {
+                coerce_literal_assigns_walk(init, declared);
+                if let Some(c) = condition {
+                    coerce_literal_assigns_expr(c, declared);
+                }
+                coerce_literal_assigns_walk(update, declared);
+                coerce_literal_assigns_walk(body, declared);
+            }
+            Statement::ForEach {
+                var_type,
+                var_name,
+                collection,
+                body,
+            } => {
+                coerce_literal_assigns_expr(collection, declared);
+                if let Some(ty) = var_type.clone() {
+                    let previous = declared.insert(var_name.clone(), ty);
+                    coerce_literal_assigns_walk(body, declared);
+                    match previous {
+                        Some(old) => {
+                            declared.insert(var_name.clone(), old);
+                        }
+                        None => {
+                            declared.remove(var_name);
+                        }
+                    }
+                } else {
+                    coerce_literal_assigns_walk(body, declared);
+                }
+            }
+            Statement::Return(Some(expr)) => coerce_literal_assigns_expr(expr, declared),
+            Statement::TryCatch {
+                try_body,
+                catch_body,
+                resources,
+                finally_body,
+                ..
+            } => {
+                coerce_literal_assigns_walk(resources, declared);
+                coerce_literal_assigns_walk(try_body, declared);
+                coerce_literal_assigns_walk(catch_body, declared);
+                if let Some(f) = finally_body {
+                    coerce_literal_assigns_walk(f, declared);
+                }
+            }
+            Statement::Synchronized { lock, body } => {
+                coerce_literal_assigns_expr(lock, declared);
+                coerce_literal_assigns_walk(body, declared);
+            }
+            Statement::Switch { discriminant, arms } => {
+                coerce_literal_assigns_expr(discriminant, declared);
+                for arm in arms {
+                    coerce_literal_assigns_walk(&mut arm.body, declared);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn coerce_literal_assigns_expr(expr: &mut Expression, declared: &mut HashMap<String, String>) {
+    match expr {
+        Expression::Lambda { params, body } => {
+            let mut saved: Vec<(String, Option<String>)> = Vec::new();
+            for (ty, name) in params {
+                saved.push((name.clone(), declared.insert(name.clone(), ty.clone())));
+            }
+            coerce_literal_assigns_walk(body, declared);
+            for (name, previous) in saved {
+                match previous {
+                    Some(old) => {
+                        declared.insert(name, old);
+                    }
+                    None => {
+                        declared.remove(&name);
+                    }
+                }
+            }
+        }
+        Expression::FieldAccess { object, .. } => coerce_literal_assigns_expr(object, declared),
+        Expression::Binary { left, right, .. } => {
+            coerce_literal_assigns_expr(left, declared);
+            coerce_literal_assigns_expr(right, declared);
+        }
+        Expression::Unary { operand, .. } => coerce_literal_assigns_expr(operand, declared),
+        Expression::Cast { expr, .. } => coerce_literal_assigns_expr(expr, declared),
+        Expression::InstanceOf { expr, .. } => coerce_literal_assigns_expr(expr, declared),
+        Expression::New { args, .. } => {
+            for a in args {
+                coerce_literal_assigns_expr(a, declared);
+            }
+        }
+        Expression::NewArray { size, .. } => coerce_literal_assigns_expr(size, declared),
+        Expression::ArrayAccess { array, index } => {
+            coerce_literal_assigns_expr(array, declared);
+            coerce_literal_assigns_expr(index, declared);
+        }
+        Expression::Ternary {
+            condition,
+            then_expr,
+            else_expr,
+        } => {
+            coerce_literal_assigns_expr(condition, declared);
+            coerce_literal_assigns_expr(then_expr, declared);
+            coerce_literal_assigns_expr(else_expr, declared);
+        }
+        Expression::Invoke { args, .. } => {
+            for a in args {
+                coerce_literal_assigns_expr(a, declared);
+            }
+        }
+        Expression::Concat { parts, .. } => {
+            for part in parts {
+                coerce_literal_assigns_expr(part, declared);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -499,7 +710,7 @@ pub(crate) fn try_fold_builder_call(
         };
         // `append(boolean)` arrives as `iconst_0/1`: coerce via descriptor.
         let (params, _) = parse_descriptor(desc);
-        cast_boolean_args(args, &params);
+        coerce_literal_args(args, &params);
         parts.push(args[0].clone());
         Some(Expression::Concat { builder, parts })
     } else if method == "toString" && args.is_empty() {
