@@ -30,6 +30,423 @@ pub(crate) fn dedupe_catch_vars(stmts: &mut [Statement], params: &[String]) {
     dedupe_catch_walk(stmts, &mut used, &mut next);
 }
 
+/// Restructuring can place handler-tail code that reads the exception
+/// local after the try/catch binding it (`throw e;` in a merged tail,
+/// finally duplication artifacts). Java scopes the catch variable to
+/// the handler, so those references are unresolved. When a catch
+/// variable escapes into the statements following its try/catch,
+/// hoist it: declare `<type> e = null;` before the try, rename the
+/// handler variable, and assign it as the handler's first statement.
+/// This matches the bytecode, where the exception local lives across
+/// the whole region.
+pub(crate) fn hoist_escaping_catch_vars(stmts: &mut Vec<Statement>, params: &[String]) {
+    let mut used: std::collections::HashSet<String> = params.iter().cloned().collect();
+    collect_declared_names(stmts, &mut used);
+    hoist_catch_walk_list(stmts, &mut used);
+}
+
+fn hoist_catch_walk_list(stmts: &mut Vec<Statement>, used: &mut std::collections::HashSet<String>) {
+    let mut i = 0;
+    while i < stmts.len() {
+        let mut hoisted = false;
+        if let Statement::TryCatch {
+            catch_type,
+            catch_var,
+            finally_body,
+            ..
+        } = &stmts[i]
+        {
+            let name = catch_var.clone();
+            let escapes = finally_body
+                .as_ref()
+                .is_some_and(|f| stmts_reference_free(f, &name))
+                || stmts_reference_free(&stmts[i + 1..], &name);
+            if escapes && !stmts_declare_name(&stmts[i + 1..], &name) {
+                let mut fresh = format!("{name}Caught");
+                let mut counter = 2usize;
+                while used.contains(&fresh) {
+                    fresh = format!("{name}Caught{counter}");
+                    counter += 1;
+                }
+                used.insert(fresh.clone());
+                let hoisted_type = if catch_type.contains('|') {
+                    "Exception".to_string()
+                } else {
+                    catch_type.clone()
+                };
+                if let Statement::TryCatch {
+                    catch_var,
+                    catch_body,
+                    ..
+                } = &mut stmts[i]
+                {
+                    catch_body.insert(
+                        0,
+                        Statement::Assign {
+                            target: name.clone(),
+                            value: Expression::Local(fresh.clone()),
+                        },
+                    );
+                    *catch_var = fresh;
+                }
+                stmts.insert(
+                    i,
+                    Statement::VarDecl {
+                        target: name,
+                        var_type: Some(hoisted_type),
+                        value: Some(Expression::ConstNull),
+                    },
+                );
+                hoisted = true;
+            }
+        }
+        i += if hoisted { 2 } else { 1 };
+    }
+
+    for stmt in stmts.iter_mut() {
+        hoist_catch_walk_stmt(stmt, used);
+    }
+}
+
+fn hoist_catch_walk_stmt(stmt: &mut Statement, used: &mut std::collections::HashSet<String>) {
+    match stmt {
+        Statement::Assign { value, .. } => hoist_catch_walk_expr(value, used),
+        Statement::VarDecl { value: Some(v), .. } => hoist_catch_walk_expr(v, used),
+        Statement::Expression(expr) => hoist_catch_walk_expr(expr, used),
+        Statement::Return(Some(expr)) => hoist_catch_walk_expr(expr, used),
+        Statement::If {
+            condition,
+            then_body,
+            else_body,
+        } => {
+            hoist_catch_walk_expr(condition, used);
+            hoist_catch_walk_list(then_body, used);
+            if let Some(eb) = else_body {
+                hoist_catch_walk_list(eb, used);
+            }
+        }
+        Statement::While { condition, body } => {
+            hoist_catch_walk_expr(condition, used);
+            hoist_catch_walk_list(body, used);
+        }
+        Statement::For {
+            init,
+            condition,
+            update,
+            body,
+        } => {
+            hoist_catch_walk_list(init, used);
+            if let Some(c) = condition {
+                hoist_catch_walk_expr(c, used);
+            }
+            hoist_catch_walk_list(update, used);
+            hoist_catch_walk_list(body, used);
+        }
+        Statement::ForEach {
+            collection, body, ..
+        } => {
+            hoist_catch_walk_expr(collection, used);
+            hoist_catch_walk_list(body, used);
+        }
+        Statement::Synchronized { lock, body } => {
+            hoist_catch_walk_expr(lock, used);
+            hoist_catch_walk_list(body, used);
+        }
+        Statement::Switch { discriminant, arms } => {
+            hoist_catch_walk_expr(discriminant, used);
+            for arm in arms {
+                hoist_catch_walk_list(&mut arm.body, used);
+            }
+        }
+        Statement::TryCatch {
+            try_body,
+            catch_body,
+            resources,
+            finally_body,
+            ..
+        } => {
+            hoist_catch_walk_list(resources, used);
+            hoist_catch_walk_list(try_body, used);
+            hoist_catch_walk_list(catch_body, used);
+            if let Some(f) = finally_body {
+                hoist_catch_walk_list(f, used);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn hoist_catch_walk_expr(expr: &mut Expression, used: &mut std::collections::HashSet<String>) {
+    match expr {
+        Expression::Lambda { body, .. } => hoist_catch_walk_list(body, used),
+        Expression::FieldAccess { object, .. } => hoist_catch_walk_expr(object, used),
+        Expression::Binary { left, right, .. } => {
+            hoist_catch_walk_expr(left, used);
+            hoist_catch_walk_expr(right, used);
+        }
+        Expression::Unary { operand, .. } => hoist_catch_walk_expr(operand, used),
+        Expression::Cast { expr, .. } => hoist_catch_walk_expr(expr, used),
+        Expression::InstanceOf { expr, .. } => hoist_catch_walk_expr(expr, used),
+        Expression::New { args, .. } => {
+            for a in args {
+                hoist_catch_walk_expr(a, used);
+            }
+        }
+        Expression::NewArray { size, .. } => hoist_catch_walk_expr(size, used),
+        Expression::ArrayAccess { array, index } => {
+            hoist_catch_walk_expr(array, used);
+            hoist_catch_walk_expr(index, used);
+        }
+        Expression::Ternary {
+            condition,
+            then_expr,
+            else_expr,
+        } => {
+            hoist_catch_walk_expr(condition, used);
+            hoist_catch_walk_expr(then_expr, used);
+            hoist_catch_walk_expr(else_expr, used);
+        }
+        Expression::Invoke { args, .. } => {
+            for a in args {
+                hoist_catch_walk_expr(a, used);
+            }
+        }
+        Expression::Concat { parts, .. } => {
+            for part in parts {
+                hoist_catch_walk_expr(part, used);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// True when `stmts` read `name` without an intervening binding of it
+/// (nested catch/for-each/lambda parameters shadow for their bodies).
+fn stmts_reference_free(stmts: &[Statement], name: &str) -> bool {
+    stmts.iter().any(|s| stmt_references_free(s, name))
+}
+
+fn stmt_references_free(stmt: &Statement, name: &str) -> bool {
+    match stmt {
+        Statement::Assign { target, value } => target == name || expr_references_free(value, name),
+        Statement::VarDecl { value, .. } => value
+            .as_ref()
+            .is_some_and(|v| expr_references_free(v, name)),
+        Statement::Expression(expr) => expr_references_free(expr, name),
+        Statement::If {
+            condition,
+            then_body,
+            else_body,
+        } => {
+            expr_references_free(condition, name)
+                || stmts_reference_free(then_body, name)
+                || else_body
+                    .as_ref()
+                    .is_some_and(|eb| stmts_reference_free(eb, name))
+        }
+        Statement::While { condition, body } => {
+            expr_references_free(condition, name) || stmts_reference_free(body, name)
+        }
+        Statement::For {
+            init,
+            condition,
+            update,
+            body,
+        } => {
+            stmts_reference_free(init, name)
+                || condition
+                    .as_ref()
+                    .is_some_and(|c| expr_references_free(c, name))
+                || stmts_reference_free(update, name)
+                || stmts_reference_free(body, name)
+        }
+        Statement::ForEach {
+            var_name,
+            collection,
+            body,
+            ..
+        } => {
+            expr_references_free(collection, name)
+                || (var_name != name && stmts_reference_free(body, name))
+        }
+        Statement::Return(Some(expr)) => expr_references_free(expr, name),
+        Statement::TryCatch {
+            try_body,
+            catch_var,
+            catch_body,
+            resources,
+            finally_body,
+            ..
+        } => {
+            stmts_reference_free(resources, name)
+                || stmts_reference_free(try_body, name)
+                || (catch_var != name && stmts_reference_free(catch_body, name))
+                || finally_body
+                    .as_ref()
+                    .is_some_and(|f| stmts_reference_free(f, name))
+        }
+        Statement::Synchronized { lock, body } => {
+            expr_references_free(lock, name) || stmts_reference_free(body, name)
+        }
+        Statement::Switch { discriminant, arms } => {
+            expr_references_free(discriminant, name)
+                || arms.iter().any(|a| stmts_reference_free(&a.body, name))
+        }
+        Statement::Unknown(text) => contains_identifier(text, name),
+        _ => false,
+    }
+}
+
+fn expr_references_free(expr: &Expression, name: &str) -> bool {
+    match expr {
+        Expression::Local(n) => n == name,
+        Expression::FieldAccess { object, .. } => expr_references_free(object, name),
+        Expression::Binary { left, right, .. } => {
+            expr_references_free(left, name) || expr_references_free(right, name)
+        }
+        Expression::Unary { operand, .. } => expr_references_free(operand, name),
+        Expression::Cast { expr, .. } => expr_references_free(expr, name),
+        Expression::InstanceOf { expr, .. } => expr_references_free(expr, name),
+        Expression::New { args, .. } => args.iter().any(|a| expr_references_free(a, name)),
+        Expression::NewArray { size, .. } => expr_references_free(size, name),
+        Expression::ArrayAccess { array, index } => {
+            expr_references_free(array, name) || expr_references_free(index, name)
+        }
+        Expression::Ternary {
+            condition,
+            then_expr,
+            else_expr,
+        } => {
+            expr_references_free(condition, name)
+                || expr_references_free(then_expr, name)
+                || expr_references_free(else_expr, name)
+        }
+        Expression::Invoke { target, args } => {
+            target == name
+                || target.starts_with(&format!("{name}."))
+                || args.iter().any(|a| expr_references_free(a, name))
+        }
+        Expression::Concat { parts, .. } => parts.iter().any(|p| expr_references_free(p, name)),
+        Expression::Lambda { params, body } => {
+            !params.iter().any(|(_, p)| p == name) && stmts_reference_free(body, name)
+        }
+        Expression::Unknown(text) => contains_identifier(text, name),
+        _ => false,
+    }
+}
+
+fn contains_identifier(text: &str, name: &str) -> bool {
+    replace_identifier(text, name, "\u{1}") != text
+}
+
+/// True when `stmts` declare `name` as a local anywhere (hoisting would
+/// collide with that declaration).
+fn stmts_declare_name(stmts: &[Statement], name: &str) -> bool {
+    stmts.iter().any(|s| stmt_declares_name(s, name))
+}
+
+fn stmt_declares_name(stmt: &Statement, name: &str) -> bool {
+    match stmt {
+        Statement::VarDecl { target, value, .. } => {
+            target == name || value.as_ref().is_some_and(|v| expr_declares_name(v, name))
+        }
+        Statement::Assign { value, .. } => expr_declares_name(value, name),
+        Statement::Expression(expr) => expr_declares_name(expr, name),
+        Statement::If {
+            condition,
+            then_body,
+            else_body,
+        } => {
+            expr_declares_name(condition, name)
+                || stmts_declare_name(then_body, name)
+                || else_body
+                    .as_ref()
+                    .is_some_and(|eb| stmts_declare_name(eb, name))
+        }
+        Statement::While { condition, body } => {
+            expr_declares_name(condition, name) || stmts_declare_name(body, name)
+        }
+        Statement::For {
+            init,
+            condition,
+            update,
+            body,
+        } => {
+            stmts_declare_name(init, name)
+                || condition
+                    .as_ref()
+                    .is_some_and(|c| expr_declares_name(c, name))
+                || stmts_declare_name(update, name)
+                || stmts_declare_name(body, name)
+        }
+        Statement::ForEach {
+            var_name,
+            collection,
+            body,
+            ..
+        } => {
+            var_name == name
+                || expr_declares_name(collection, name)
+                || stmts_declare_name(body, name)
+        }
+        Statement::Return(Some(expr)) => expr_declares_name(expr, name),
+        Statement::TryCatch {
+            try_body,
+            catch_body,
+            resources,
+            finally_body,
+            ..
+        } => {
+            stmts_declare_name(resources, name)
+                || stmts_declare_name(try_body, name)
+                || stmts_declare_name(catch_body, name)
+                || finally_body
+                    .as_ref()
+                    .is_some_and(|f| stmts_declare_name(f, name))
+        }
+        Statement::Synchronized { lock, body } => {
+            expr_declares_name(lock, name) || stmts_declare_name(body, name)
+        }
+        Statement::Switch { discriminant, arms } => {
+            expr_declares_name(discriminant, name)
+                || arms.iter().any(|a| stmts_declare_name(&a.body, name))
+        }
+        _ => false,
+    }
+}
+
+fn expr_declares_name(expr: &Expression, name: &str) -> bool {
+    match expr {
+        Expression::Lambda { params, body } => {
+            params.iter().any(|(_, p)| p == name) || stmts_declare_name(body, name)
+        }
+        Expression::FieldAccess { object, .. } => expr_declares_name(object, name),
+        Expression::Binary { left, right, .. } => {
+            expr_declares_name(left, name) || expr_declares_name(right, name)
+        }
+        Expression::Unary { operand, .. } => expr_declares_name(operand, name),
+        Expression::Cast { expr, .. } => expr_declares_name(expr, name),
+        Expression::InstanceOf { expr, .. } => expr_declares_name(expr, name),
+        Expression::New { args, .. } => args.iter().any(|a| expr_declares_name(a, name)),
+        Expression::NewArray { size, .. } => expr_declares_name(size, name),
+        Expression::ArrayAccess { array, index } => {
+            expr_declares_name(array, name) || expr_declares_name(index, name)
+        }
+        Expression::Ternary {
+            condition,
+            then_expr,
+            else_expr,
+        } => {
+            expr_declares_name(condition, name)
+                || expr_declares_name(then_expr, name)
+                || expr_declares_name(else_expr, name)
+        }
+        Expression::Invoke { args, .. } => args.iter().any(|a| expr_declares_name(a, name)),
+        Expression::Concat { parts, .. } => parts.iter().any(|p| expr_declares_name(p, name)),
+        _ => false,
+    }
+}
+
 /// Collect every declared identifier (params are passed separately) so the
 /// rename target does not collide with an unrelated local.
 pub(crate) fn collect_declared_names(

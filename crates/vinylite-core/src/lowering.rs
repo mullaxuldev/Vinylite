@@ -383,6 +383,12 @@ pub fn lower_method_to_ast(
     // already defined"). Rename the offending handlers to fresh names.
     dedupe_catch_vars(&mut statements, &param_names);
 
+    // Restructuring sometimes leaves handler-tail code (which reads the
+    // exception local in bytecode) after the try/catch, where the catch
+    // variable is out of scope ("cannot find symbol: variable e").
+    // Hoist such variables: declare before the try, assign in the catch.
+    hoist_escaping_catch_vars(&mut statements, &param_names);
+
     MethodDecl {
         name: method_name.to_string(),
         statements,

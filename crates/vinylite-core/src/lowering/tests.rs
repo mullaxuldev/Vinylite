@@ -1187,6 +1187,46 @@ fn renames_catch_var_that_collides_with_a_local() {
 }
 
 #[test]
+fn hoists_catch_var_that_escapes_its_handler() {
+    // Restructuring leaves `throw e;` after the try/catch; in Java `e` is
+    // out of scope there. The pass must hoist a declaration before the
+    // try and assign it from the (renamed) handler variable.
+    let mut stmts = vec![
+        Statement::TryCatch {
+            try_body: vec![Statement::Expression(Expression::Invoke {
+                target: "work".to_string(),
+                args: Vec::new(),
+            })],
+            catch_type: "Exception".to_string(),
+            catch_var: "e".to_string(),
+            catch_body: vec![Statement::Return(None)],
+            resources: Vec::new(),
+            finally_body: None,
+        },
+        Statement::Expression(Expression::Unknown("throw e".to_string())),
+    ];
+    hoist_escaping_catch_vars(&mut stmts, &[]);
+    assert!(matches!(
+        &stmts[0],
+        Statement::VarDecl { target, value: Some(Expression::ConstNull), .. } if target == "e"
+    ));
+    let Statement::TryCatch {
+        catch_var,
+        catch_body,
+        ..
+    } = &stmts[1]
+    else {
+        panic!("expected TryCatch");
+    };
+    assert_eq!(catch_var, "eCaught");
+    assert!(matches!(
+        &catch_body[0],
+        Statement::Assign { target, value: Expression::Local(v) }
+            if target == "e" && v == "eCaught"
+    ));
+}
+
+#[test]
 fn keeps_genuine_integer_comparison() {
     // `(a - b) != 0` is arithmetic, not a boolean flag.
     let mut cond = Expression::Binary {
