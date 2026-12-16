@@ -159,13 +159,12 @@ Measured where recovery-first matters, not just on clean libraries:
   classpath).
 - **Recompilability** (whole-output `javac`, errors; same harness for
   both tools, see `bench/README.md`): gson **333** vs CFR's 16;
-  commons-lang3 **1221** vs CFR's 198; commons-io **1258** vs CFR's
+  commons-lang3 **860** vs CFR's 198; commons-io **697** vs CFR's
   110. CFR is ahead across the board today. Vinylite's remaining
   errors are dominated by slot-reuse local typing (one bytecode slot
   rendered with a single name/type across incompatible uses),
   generic conversions on raw instantiations of anonymous subclasses,
-  lambda parameter typing, enum-constant constructor arguments, and
-  try/catch restructuring leftovers. (Earlier "4" and "2" figures
+  and try/catch restructuring leftovers. (Earlier "4" and "2" figures
   for lang3/io measured with a broken `module-info.java` in the set
   were the javac early-bail artifact described below — retracted.)
   Output is deterministic: two runs are byte-identical
