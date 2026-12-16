@@ -175,6 +175,42 @@ pub(crate) fn apply_types_recursive(
     }
 }
 
+/// Short display form of a dotted type (`java.lang.String` -> `String`,
+/// `java.util.Map$Entry` -> `Entry`, arrays keep their brackets).
+fn short_display_type(full: &str) -> String {
+    let normalized = crate::ast::normalize_nested(full);
+    normalized
+        .rsplit('.')
+        .next()
+        .unwrap_or(&normalized)
+        .to_string()
+}
+
+/// Confident numeric type of an expression known to be numeric, for
+/// arithmetic result inference. None when not provably numeric.
+fn confident_numeric_type(expr: &Expression) -> Option<&'static str> {
+    match infer_expr_type(expr)?.as_str() {
+        "byte" => Some("byte"),
+        "short" => Some("short"),
+        "int" => Some("int"),
+        "long" => Some("long"),
+        "float" => Some("float"),
+        "double" => Some("double"),
+        "char" => Some("char"),
+        _ => None,
+    }
+}
+
+fn numeric_promotion(a: &'static str, b: &'static str) -> &'static str {
+    let rank = |t: &str| match t {
+        "double" => 4,
+        "float" => 3,
+        "long" => 2,
+        _ => 1,
+    };
+    if rank(a) >= rank(b) { a } else { b }
+}
+
 pub(crate) fn infer_expr_type(expr: &Expression) -> Option<String> {
     match expr {
         Expression::New { class, .. } => Some(class.clone()),
@@ -186,16 +222,50 @@ pub(crate) fn infer_expr_type(expr: &Expression) -> Option<String> {
         Expression::ConstDouble(_) => Some("double".to_string()),
         Expression::Concat { builder, .. } => Some(builder.clone()),
         Expression::NewArray { element_type, .. } => Some(format!("{element_type}[]")),
-        Expression::Binary {
-            op: BinaryOp::Add,
-            left,
+        Expression::Invoke { ret: Some(ret), .. } => Some(short_display_type(ret)),
+        Expression::Binary { op, left, right } => match op {
+            BinaryOp::Lt
+            | BinaryOp::Gt
+            | BinaryOp::Le
+            | BinaryOp::Ge
+            | BinaryOp::Eq
+            | BinaryOp::Ne
+            | BinaryOp::BoolAnd
+            | BinaryOp::BoolOr => Some("boolean".to_string()),
+            _ => {
+                // String concatenation infers String when either side is.
+                let left_str = matches!(left.as_ref(), Expression::ConstString(_))
+                    || matches!(right.as_ref(), Expression::ConstString(_))
+                    || matches!(left.as_ref(), Expression::Concat { .. })
+                    || matches!(right.as_ref(), Expression::Concat { .. })
+                    || infer_expr_type(left).as_deref() == Some("String")
+                    || infer_expr_type(right).as_deref() == Some("String");
+                if *op == BinaryOp::Add && left_str {
+                    Some("String".to_string())
+                } else {
+                    match (confident_numeric_type(left), confident_numeric_type(right)) {
+                        (Some(a), Some(b)) => Some(numeric_promotion(a, b).to_string()),
+                        _ => None,
+                    }
+                }
+            }
+        },
+        Expression::Unary {
+            op: UnaryOp::Neg,
+            operand,
+        } => confident_numeric_type(operand).map(str::to_string),
+        Expression::Ternary {
+            then_expr,
+            else_expr,
             ..
         } => {
-            // String concatenation infers String when either side is a string.
-            if matches!(left.as_ref(), Expression::ConstString(_)) {
-                Some("String".to_string())
-            } else {
-                None
+            let a = infer_expr_type(then_expr);
+            let b = infer_expr_type(else_expr);
+            match (a, b) {
+                (Some(x), Some(y)) if x == y => Some(x),
+                (Some(x), None) => Some(x),
+                (None, Some(y)) => Some(y),
+                _ => None,
             }
         }
         _ => None,
@@ -208,7 +278,9 @@ pub(crate) fn infer_name_for_var(target: &str, value: &Expression) -> Option<Str
     }
     match value {
         Expression::Invoke {
-            target: inv_target, ..
+            ret: _,
+            target: inv_target,
+            ..
         } => {
             if inv_target.ends_with("ImageIO.read") || inv_target.ends_with(".read") {
                 Some("bufferedImage".to_string())
@@ -363,7 +435,7 @@ pub(crate) fn rename_var_in_expr(expr: &mut Expression, old_name: &str, new_name
                 rename_var_in_expr(a, old_name, new_name);
             }
         }
-        Expression::Invoke { target, args } => {
+        Expression::Invoke { target, args, .. } => {
             if target == old_name {
                 *target = new_name.to_string();
             } else if target.starts_with(&format!("{old_name}.")) {

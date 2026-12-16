@@ -233,7 +233,7 @@ pub(crate) fn expr_references_var(expr: &Expression, var: &str) -> bool {
         Expression::Cast { expr, .. } => expr_references_var(expr, var),
         Expression::InstanceOf { expr, .. } => expr_references_var(expr, var),
         Expression::New { args, .. } => args.iter().any(|a| expr_references_var(a, var)),
-        Expression::Invoke { target, args } => {
+        Expression::Invoke { target, args, .. } => {
             target == var
                 || target.starts_with(&format!("{var}."))
                 || args.iter().any(|a| expr_references_var(a, var))

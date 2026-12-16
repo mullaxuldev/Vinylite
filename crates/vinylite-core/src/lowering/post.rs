@@ -321,7 +321,7 @@ fn expr_references_free(expr: &Expression, name: &str) -> bool {
                 || expr_references_free(then_expr, name)
                 || expr_references_free(else_expr, name)
         }
-        Expression::Invoke { target, args } => {
+        Expression::Invoke { target, args, .. } => {
             target == name
                 || target.starts_with(&format!("{name}."))
                 || args.iter().any(|a| expr_references_free(a, name))

@@ -95,7 +95,7 @@ pub(crate) fn match_primary_suppress_try(stmts: &[Statement], i: usize) -> Optio
     if inner_try.len() != 1 {
         return None;
     }
-    let Statement::Expression(Expression::Invoke { target, args }) = &inner_try[0] else {
+    let Statement::Expression(Expression::Invoke { target, args, .. }) = &inner_try[0] else {
         return None;
     };
     if !args.is_empty() || !target.ends_with(".close") {
@@ -125,7 +125,7 @@ pub(crate) fn close_arm_target(arm: &[Statement]) -> Option<String> {
         return None;
     }
     match &arm[0] {
-        Statement::Expression(Expression::Invoke { target, args })
+        Statement::Expression(Expression::Invoke { target, args, .. })
             if args.is_empty() && target.ends_with(".close") =>
         {
             Some(
@@ -157,7 +157,7 @@ pub(crate) fn is_null_check(cond: &Expression, res: &str) -> bool {
 /// An arm containing `prim.addSuppressed(x)` (single argument).
 pub(crate) fn suppresses_on_prim(arm: &[Statement], prim: &str) -> bool {
     arm.iter().any(|s| match s {
-        Statement::Expression(Expression::Invoke { target, args }) => {
+        Statement::Expression(Expression::Invoke { target, args, .. }) => {
             target == &format!("{prim}.addSuppressed") && args.len() == 1
         }
         _ => false,
@@ -337,7 +337,7 @@ pub(crate) fn hoist_twr_resource(stmts: &mut Vec<Statement>, i: usize, res: &str
     if try_pos + 1 < stmts.len() {
         let sibling_close = matches!(
             &stmts[try_pos + 1],
-            Statement::Expression(Expression::Invoke { target, args })
+            Statement::Expression(Expression::Invoke { target, args, .. })
             if *target == format!("{res}.close") && args.is_empty()
         ) || matches!(
             &stmts[try_pos + 1],
@@ -348,7 +348,7 @@ pub(crate) fn hoist_twr_resource(stmts: &mut Vec<Statement>, i: usize, res: &str
             } if then_body.len() == 1
                 && matches!(
                     &then_body[0],
-                    Statement::Expression(Expression::Invoke { target, args })
+                    Statement::Expression(Expression::Invoke { target, args, .. })
                     if *target == format!("{res}.close") && args.is_empty()
                 )
         );
@@ -561,7 +561,7 @@ pub(crate) fn finalize_try_shapes(stmts: &mut Vec<Statement>) {
             };
             let closes_at_end = matches!(
                 try_body.last(),
-                Some(Statement::Expression(Expression::Invoke { target, args }))
+                Some(Statement::Expression(Expression::Invoke { target, args, .. }))
                 if *target == format!("{res_target}.close") && args.is_empty()
             );
             if !closes_at_end {

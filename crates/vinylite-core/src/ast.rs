@@ -127,6 +127,9 @@ pub enum Expression {
     Invoke {
         target: String,
         args: Vec<Expression>,
+        /// Descriptor return type (dotted) when the lowering stack machine
+        /// knew it; feeds type inference for store splitting. Not rendered.
+        ret: Option<String>,
     },
     /// An in-progress `StringBuilder`/`StringBuffer` append chain:
     /// `new StringBuilder().append(a).append(b)`. Folded to `a + b` when
@@ -938,12 +941,14 @@ fn invoke_target_keeps_dollar_in_field_receivers() {
     // Synthetic capture fields (`val$longAdapter`) must not be rewritten
     // to `val.longAdapter` by type-name normalization of the invoke target.
     let expr = Expression::Invoke {
+        ret: None,
         target: "this.val$longAdapter.write".to_string(),
         args: vec![],
     };
     assert_eq!(render_expression_pub(&expr), "this.val$longAdapter.write()");
     // Capitalized (static-call) receivers still normalize nested types.
     let expr = Expression::Invoke {
+        ret: None,
         target: "Outer$Inner.run".to_string(),
         args: vec![],
     };
@@ -1228,7 +1233,7 @@ fn render_expression_at(expr: &Expression, indent: usize) -> String {
                 re(else_expr)
             )
         }
-        Expression::Invoke { target, args } => {
+        Expression::Invoke { target, args, .. } => {
             let rendered_args: Vec<String> = args.iter().map(&re).collect();
             // Targets are receiver expressions, not type names: only a
             // leading capitalized (static-call) receiver is a type whose
@@ -1521,6 +1526,7 @@ mod tests {
                     keys: vec![1, 2],
                     is_default: false,
                     body: vec![Statement::Expression(Expression::Invoke {
+                        ret: None,
                         target: "run".to_string(),
                         args: vec![],
                     })],

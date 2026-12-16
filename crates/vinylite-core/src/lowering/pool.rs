@@ -107,6 +107,17 @@ pub(crate) fn short_name(full: &str) -> String {
     full.rsplit('.').next().unwrap_or(full).to_string()
 }
 
+/// Return type of a method descriptor as a dotted display name
+/// (`java.lang.String`, `int[]`), or None for void.
+pub(crate) fn descriptor_ret(desc: &str) -> Option<String> {
+    let (_, ret) = parse_descriptor(desc);
+    if ret.is_empty() || ret == "void" {
+        None
+    } else {
+        Some(ret)
+    }
+}
+
 /// Split a JVM type descriptor into (base display name, array dimensions):
 /// `[[F` → (`float`, 2), `[Ljava/lang/String;` → (`String`, 1),
 /// `com/foo/Bar` → (`Bar`, 0). Handles already-dotted names too.

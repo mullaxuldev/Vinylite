@@ -337,6 +337,7 @@ impl<'a> StackMachine<'a> {
                                         .collect();
                                     call_args.extend(param_locals);
                                     let invoke = Expression::Invoke {
+                                        ret: descriptor_ret(&impl_method.2),
                                         target: if target == "this" || target.is_empty() {
                                             impl_method.1.clone()
                                         } else {
@@ -364,6 +365,7 @@ impl<'a> StackMachine<'a> {
         coerce_literal_args(&mut args, &params);
         if desc.ends_with(")V") {
             let invoke = Expression::Invoke {
+                ret: None,
                 target: if short.is_empty() {
                     method.clone()
                 } else {
@@ -374,6 +376,7 @@ impl<'a> StackMachine<'a> {
             self.emit(Statement::Expression(invoke));
         } else {
             let invoke = Expression::Invoke {
+                ret: descriptor_ret(desc),
                 target: if short.is_empty() {
                     method.clone()
                 } else {
@@ -906,6 +909,7 @@ impl<'a> StackMachine<'a> {
                                 Expression::This => {
                                     // Real super() call from inside constructor
                                     self.emit(Statement::Expression(Expression::Invoke {
+                                        ret: None,
                                         target: "super".to_string(),
                                         args,
                                     }));
@@ -931,6 +935,7 @@ impl<'a> StackMachine<'a> {
                             let (params, _) = parse_descriptor(&desc);
                             coerce_literal_args(&mut args, &params);
                             let invoke = Expression::Invoke {
+                                ret: descriptor_ret(&desc),
                                 target: format!("{short}.{method}"),
                                 args,
                             };
@@ -982,7 +987,11 @@ impl<'a> StackMachine<'a> {
                                 } else {
                                     format!("{receiver_str}.{method}")
                                 };
-                                let invoke = Expression::Invoke { target, args };
+                                let invoke = Expression::Invoke {
+                                    target,
+                                    args,
+                                    ret: descriptor_ret(&desc),
+                                };
                                 if desc.ends_with(")V") {
                                     self.emit(Statement::Expression(invoke));
                                 } else {

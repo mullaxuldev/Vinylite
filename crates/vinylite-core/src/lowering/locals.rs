@@ -86,7 +86,7 @@ pub(crate) fn walk_reads_scoped(expr: &Expression, scope: usize, walk: &mut Scop
             walk_reads_scoped(array, scope, walk);
             walk_reads_scoped(index, scope, walk);
         }
-        Expression::Invoke { target, args } => {
+        Expression::Invoke { target, args, .. } => {
             // The receiver is baked into `target` ("recv.method"); it is not
             // an Expression::Local read, so nothing to record for it here.
             let _ = target;
@@ -491,7 +491,7 @@ pub(crate) fn apply_active_map(
             apply_active_map(array, active);
             apply_active_map(index, active);
         }
-        Expression::Invoke { target, args } => {
+        Expression::Invoke { target, args, .. } => {
             for (base, cur) in active.iter() {
                 if target == base {
                     *target = cur.clone();
@@ -976,6 +976,7 @@ pub(crate) fn restructure_for_each_loops_recursive(stmts: &mut Vec<Statement>) {
             }
             | Statement::Assign { target, value: val } => {
                 if let Expression::Invoke {
+                    ret: _,
                     target: inv_target,
                     args,
                 } = val
@@ -1008,6 +1009,7 @@ pub(crate) fn restructure_for_each_loops_recursive(stmts: &mut Vec<Statement>) {
             Statement::While {
                 condition:
                     Expression::Invoke {
+                        ret: _,
                         target: cond_target,
                         ..
                     },

@@ -532,6 +532,7 @@ fn ternary_does_not_nest_in_call_args() {
         then_body: vec![Statement::Assign {
             target: "x".to_string(),
             value: Expression::Invoke {
+                ret: None,
                 target: "f".to_string(),
                 args: vec![nested],
             },
@@ -699,7 +700,7 @@ fn stack_composes_invoke_with_args() {
     );
     assert_eq!(method.statements.len(), 1);
     match &method.statements[0] {
-        Statement::Expression(Expression::Invoke { target, args }) => {
+        Statement::Expression(Expression::Invoke { target, args, .. }) => {
             assert_eq!(target, "System.out.println");
             assert_eq!(args.len(), 1);
             assert_eq!(args[0], Expression::ConstString("hello".to_string()));
@@ -1130,6 +1131,7 @@ fn hoists_super_call_before_this_field_assignment() {
             value: Expression::Local("this$0".to_string()),
         },
         Statement::Expression(Expression::Invoke {
+            ret: None,
             target: "super".to_string(),
             args: Vec::new(),
         }),
@@ -1157,12 +1159,14 @@ fn renames_catch_var_that_collides_with_a_local() {
         },
         Statement::TryCatch {
             try_body: vec![Statement::Expression(Expression::Invoke {
+                ret: None,
                 target: "e".to_string(),
                 args: Vec::new(),
             })],
             catch_type: "IOException".to_string(),
             catch_var: "e".to_string(),
             catch_body: vec![Statement::Expression(Expression::Invoke {
+                ret: None,
                 target: "e".to_string(),
                 args: Vec::new(),
             })],
@@ -1194,6 +1198,7 @@ fn hoists_catch_var_that_escapes_its_handler() {
     let mut stmts = vec![
         Statement::TryCatch {
             try_body: vec![Statement::Expression(Expression::Invoke {
+                ret: None,
                 target: "work".to_string(),
                 args: Vec::new(),
             })],
@@ -1892,6 +1897,7 @@ fn null_guarded_close_folds_into_twr_header() {
     // guarded sibling close must fold into `try (res) { .. }`.
     let close = || {
         Statement::Expression(Expression::Invoke {
+            ret: None,
             target: "out.close".to_string(),
             args: vec![],
         })
@@ -1917,6 +1923,7 @@ fn null_guarded_close_folds_into_twr_header() {
                         right: Box::new(Expression::ConstNull),
                     },
                     then_body: vec![Statement::Expression(Expression::Invoke {
+                        ret: None,
                         target: "prim.addSuppressed".to_string(),
                         args: vec![Expression::Local("ce".to_string())],
                     })],
@@ -1964,6 +1971,7 @@ fn structured_handler_close_folds_into_twr_header() {
     // just decl + body + the doubled null-guard with suppression.
     let close = || {
         Statement::Expression(Expression::Invoke {
+            ret: None,
             target: "out.close".to_string(),
             args: vec![],
         })
@@ -1979,6 +1987,7 @@ fn structured_handler_close_folds_into_twr_header() {
             value: Expression::Local("fresh".to_string()),
         },
         Statement::Expression(Expression::Invoke {
+            ret: None,
             target: "IOUtils.copy".to_string(),
             args: vec![],
         }),
@@ -1988,6 +1997,7 @@ fn structured_handler_close_folds_into_twr_header() {
                 Statement::If {
                     condition: null_check(),
                     then_body: vec![Statement::Expression(Expression::Invoke {
+                        ret: None,
                         target: "prim.addSuppressed".to_string(),
                         args: vec![Expression::Local("ce".to_string())],
                     })],
@@ -2036,6 +2046,7 @@ fn redundant_checkcasts_elide_safely() {
         }),
     ];
     let call = Expression::Invoke {
+        ret: None,
         target: "Util.getFile".to_string(),
         args: vec![],
     };
