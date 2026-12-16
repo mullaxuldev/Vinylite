@@ -863,6 +863,26 @@ fn render_statement(stmt: &Statement, indent: usize) -> String {
 /// (top-level) class name, not a nested path. Splitting `.$Gson$Types`
 /// into `..Gson` used to emit invalid double-dot names.
 pub fn normalize_nested(ty: &str) -> String {
+    // Type names ending in `$<digits>` are anonymous classes emitted as flat
+    // top-level files; their binary name IS the source name there, so
+    // partial normalization would produce unresolvable `Outer.Inner$1`
+    // references and imports. (Method names like `access$000` must NOT be
+    // treated as types — those go through normalize_nested_expr.)
+    let base_end = ty.find('<').unwrap_or(ty.len());
+    let base = &ty[..base_end];
+    if let Some(dollar) = base.rfind('$')
+        && dollar + 1 < base.len()
+        && base[dollar + 1..].chars().all(|c| c.is_ascii_digit())
+    {
+        return ty.to_string();
+    }
+    normalize_nested_expr(ty)
+}
+
+/// Normalization for expression-ish strings (invoke targets such as
+/// `LocaleUtils$SyncAvoid.access$000()`), where a trailing `$<digits>`
+/// marks a synthetic method name, not an anonymous class.
+pub fn normalize_nested_expr(ty: &str) -> String {
     let mut result = String::with_capacity(ty.len());
     let mut chars = ty.chars().peekable();
     let mut at_segment_start = true;
@@ -904,11 +924,11 @@ pub fn normalize_nested(ty: &str) -> String {
     result
 }
 
-/// Normalize only the `$` to `.` for type names, without package stripping.
-/// Used for invoke targets, method refs, etc. where receiver must be preserved.
+/// Normalize a type name for rendering, without package stripping.
+/// Casts/instanceof/method refs/class literals carry real type names,
+/// so they use the atomic-aware `normalize_nested`.
 fn normalize_type_name(ty: &str) -> String {
-    let normalized = normalize_nested(ty);
-    normalized.trim_start_matches('.').to_string()
+    normalize_nested(ty).trim_start_matches('.').to_string()
 }
 
 #[test]
@@ -934,6 +954,31 @@ fn keeps_anonymous_and_led_dollar_segments_atomic() {
         "com.google.gson.internal.$Gson$Types$WildcardTypeImpl"
     );
     assert_eq!(normalize_nested("$A$B"), "$A$B");
+    // Trailing `$<digits>` marks an anonymous class emitted as a flat
+    // top-level file: its binary name IS its source name.
+    assert_eq!(
+        normalize_nested("com.foo.Outer$Inner$1"),
+        "com.foo.Outer$Inner$1"
+    );
+    // ...but a trailing `$<digits>` in an *expression* string is a
+    // synthetic accessor method name, not a type.
+    assert_eq!(
+        normalize_nested_expr("LocaleUtils$SyncAvoid.access$000"),
+        "LocaleUtils.SyncAvoid.access$000"
+    );
+}
+
+#[test]
+fn invoke_targets_normalize_expressions_only() {
+    let expr = Expression::Invoke {
+        ret: None,
+        target: "LocaleUtils$SyncAvoid.access$000".to_string(),
+        args: vec![],
+    };
+    assert_eq!(
+        render_expression_pub(&expr),
+        "LocaleUtils.SyncAvoid.access$000()"
+    );
 }
 
 #[test]
@@ -1237,10 +1282,10 @@ fn render_expression_at(expr: &Expression, indent: usize) -> String {
             let rendered_args: Vec<String> = args.iter().map(&re).collect();
             // Targets are receiver expressions, not type names: only a
             // leading capitalized (static-call) receiver is a type whose
-            // `$` nesting normalizes. Lowercase-led expressions keep their
-            // `$` (synthetic capture fields: `this.val$longAdapter.write`).
+            // `$` nesting normalizes, and even then the expression form
+            // (so `access$000` method names survive).
             let display = if target.starts_with(|c: char| c.is_ascii_uppercase()) {
-                normalize_type_name(target)
+                normalize_nested_expr(target)
             } else {
                 target.trim_start_matches('.').to_string()
             };
