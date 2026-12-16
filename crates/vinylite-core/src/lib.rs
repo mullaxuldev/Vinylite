@@ -297,11 +297,19 @@ pub fn build_class_decl_with_classpath(
         .map(|s| s.split('<').next().unwrap_or(s) == "java.lang.Enum")
         .unwrap_or(false);
 
-    // Collect known field names
-    let known_fields: std::collections::HashSet<String> = class
+    // Collect known field names with their descriptor types (field
+    // accesses on numeric fields must not collapse `f == 0` to `!f`).
+    let known_fields: std::collections::HashMap<String, String> = class
         .fields
         .iter()
-        .filter_map(|f| get_utf8_from_pool(&class.constant_pool, f.name_index))
+        .filter_map(|f| {
+            get_utf8_from_pool(&class.constant_pool, f.name_index).map(|name| {
+                let ty = get_utf8_from_pool(&class.constant_pool, f.descriptor_index)
+                    .map(|d| crate::descriptor::parse_field_descriptor(&d))
+                    .unwrap_or_default();
+                (name, ty)
+            })
+        })
         .collect();
 
     // Multi-pass: collect lambda bodies until stable (handles nested lambdas).

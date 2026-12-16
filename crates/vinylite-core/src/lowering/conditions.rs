@@ -116,6 +116,21 @@ pub(crate) fn simplify_condition(
                         other.as_ref(),
                         Expression::Local(n) if numeric_locals.contains(n)
                     )
+                    // A numeric own-class field (`this.stackSize == 0` must
+                    // not become `!this.stackSize` over an int field).
+                    || matches!(
+                        other.as_ref(),
+                        Expression::FieldAccess { field, .. }
+                            if numeric_locals.contains(&format!("fld:{field}"))
+                    )
+                    // An invoke with a known non-boolean return type
+                    // (`obj.size() == 0` is a real int comparison).
+                    || matches!(
+                        other.as_ref(),
+                        Expression::Invoke {
+                            ret: Some(ret), ..
+                        } if ret != "boolean" && ret != "java.lang.Boolean"
+                    )
                 {
                     // restore
                     if is_int_const(left, 0) || is_int_const(left, 1) {

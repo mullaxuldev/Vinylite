@@ -576,13 +576,60 @@ pub(crate) fn is_boolean_shaped(
         } => is_boolean_shaped(operand, numeric_locals),
         Expression::InstanceOf { .. } => true,
         Expression::Local(name) => !numeric_locals.contains(name),
-        // `.length()`/`.size()` calls and array `.length` are int-valued:
-        // `x != 0` against them is a real comparison, not boolean residue.
-        Expression::Invoke { target, .. } => {
-            !matches!(target.rsplit('.').next(), Some("length" | "size"))
+        // Known non-boolean invoke returns and `.length()`/`.size()` calls
+        // are int-valued: `x != 0` against them is a real comparison.
+        Expression::Invoke { target, ret, .. } => match ret {
+            Some(ret) => ret == "boolean" || ret == "java.lang.Boolean",
+            None => !matches!(target.rsplit('.').next(), Some("length" | "size")),
+        },
+        // Array `.length` and numeric own-class fields are int-valued:
+        // `!this.stackSize` (from ifeq) must become `this.stackSize == 0`.
+        Expression::FieldAccess { field, .. } => {
+            field != "length" && !numeric_locals.contains(&format!("fld:{field}"))
         }
-        Expression::FieldAccess { field, .. } => field != "length",
         _ => false,
+    }
+}
+
+/// Recurse through `&&`/`||` and rewrite only `!(arithmetic)` leaves
+/// via the full ensure logic.
+fn ensure_not_arith_leaf(
+    expr: &mut Expression,
+    numeric_locals: &std::collections::HashSet<String>,
+) {
+    match expr {
+        Expression::Binary {
+            op: BinaryOp::BoolAnd | BinaryOp::BoolOr,
+            left,
+            right,
+        } => {
+            ensure_not_arith_leaf(left, numeric_locals);
+            ensure_not_arith_leaf(right, numeric_locals);
+        }
+        Expression::Unary {
+            op: UnaryOp::Not,
+            operand,
+        } if matches!(
+            operand.as_ref(),
+            Expression::Binary {
+                op: BinaryOp::Add
+                    | BinaryOp::Sub
+                    | BinaryOp::Mul
+                    | BinaryOp::Div
+                    | BinaryOp::Rem
+                    | BinaryOp::And
+                    | BinaryOp::Or
+                    | BinaryOp::Xor
+                    | BinaryOp::Shl
+                    | BinaryOp::Shr
+                    | BinaryOp::Ushr,
+                ..
+            }
+        ) =>
+        {
+            ensure_boolean_condition(expr, numeric_locals);
+        }
+        _ => {}
     }
 }
 
@@ -592,6 +639,25 @@ pub(crate) fn ensure_boolean_condition(
     expr: &mut Expression,
     numeric_locals: &std::collections::HashSet<String>,
 ) {
+    // Descend into conjunctions/disjunctions ONLY as far as
+    // `!`-over-arithmetic leaves (`!(value - MIN_VALUE)`, from
+    // lcmp+ifeq): they hide below boolean-shaped `&&`/`||` nodes.
+    // Other leaves keep the historical no-touch behavior (numeric
+    // attribution for locals can be slot-stale).
+    if matches!(
+        expr,
+        Expression::Binary {
+            op: BinaryOp::BoolAnd | BinaryOp::BoolOr,
+            ..
+        }
+    ) {
+        let Expression::Binary { left, right, .. } = expr else {
+            return;
+        };
+        ensure_not_arith_leaf(left, numeric_locals);
+        ensure_not_arith_leaf(right, numeric_locals);
+        return;
+    }
     if is_boolean_shaped(expr, numeric_locals) {
         return;
     }

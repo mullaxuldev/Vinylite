@@ -341,7 +341,7 @@ fn for_loop_with_if_else_body_reconstructed() {
         0x0009,
         &[],
         &std::collections::HashMap::new(),
-        &std::collections::HashSet::new(),
+        &std::collections::HashMap::new(),
     );
     // The counted loop must be canonicalized into a For whose body keeps
     // the if/else: For { init: [var_2 = 0], cond: var_2 < 5,
@@ -449,7 +449,7 @@ fn ternary_reconstruction_from_if_else_assignment() {
         0x0009,
         &[],
         &std::collections::HashMap::new(),
-        &std::collections::HashSet::new(),
+        &std::collections::HashMap::new(),
     );
     let debug = format!("{:?}", method.statements);
     assert!(debug.contains("Ternary"), "ternary missing, got: {debug}");
@@ -618,7 +618,7 @@ fn stack_composes_load_and_getfield() {
         0,
         &[],
         &std::collections::HashMap::new(),
-        &std::collections::HashSet::new(),
+        &std::collections::HashMap::new(),
     );
     assert_eq!(method.statements.len(), 1);
     match &method.statements[0] {
@@ -696,7 +696,7 @@ fn stack_composes_invoke_with_args() {
         0,
         &[],
         &std::collections::HashMap::new(),
-        &std::collections::HashSet::new(),
+        &std::collections::HashMap::new(),
     );
     assert_eq!(method.statements.len(), 1);
     match &method.statements[0] {
@@ -775,7 +775,7 @@ fn new_constructor_composes() {
         0,
         &[],
         &std::collections::HashMap::new(),
-        &std::collections::HashSet::new(),
+        &std::collections::HashMap::new(),
     );
     // var_1 = new Foo(); (trailing void return removed)
     assert_eq!(method.statements.len(), 1);
@@ -819,7 +819,7 @@ fn return_composes_value() {
         0,
         &[],
         &std::collections::HashMap::new(),
-        &std::collections::HashSet::new(),
+        &std::collections::HashMap::new(),
     );
     assert_eq!(method.statements.len(), 1);
     match &method.statements[0] {
@@ -910,7 +910,7 @@ fn putfield_composes_with_stack() {
         0,
         &[],
         &std::collections::HashMap::new(),
-        &std::collections::HashSet::new(),
+        &std::collections::HashMap::new(),
     );
     assert_eq!(method.statements.len(), 1);
     match &method.statements[0] {
@@ -984,7 +984,7 @@ fn store_reuses_lvt_name_without_splitting() {
         0x0008,
         &[],
         &std::collections::HashMap::new(),
-        &std::collections::HashSet::new(),
+        &std::collections::HashMap::new(),
     );
     let rendered = method
         .statements
@@ -1366,7 +1366,7 @@ fn reconstructs_tableswitch_with_default() {
         0x0008,
         &[],
         &std::collections::HashMap::new(),
-        &std::collections::HashSet::new(),
+        &std::collections::HashMap::new(),
     );
     assert_eq!(method.statements.len(), 1);
     match &method.statements[0] {
@@ -1453,7 +1453,7 @@ fn distributes_switch_join_store_per_arm() {
         0x0008,
         &[],
         &std::collections::HashMap::new(),
-        &std::collections::HashSet::new(),
+        &std::collections::HashMap::new(),
     );
     // The join variable may be hoisted to a top-level declaration
     // (slot-reuse fix); the switch itself carries per-arm stores.
@@ -1542,7 +1542,7 @@ fn unreachable_trap_between_arms_does_not_poison_join() {
         0x0008,
         &[],
         &std::collections::HashMap::new(),
-        &std::collections::HashSet::new(),
+        &std::collections::HashMap::new(),
     );
     let rendered = format!("{:?}", method.statements);
     // The trap must not leak into the output...
@@ -1649,7 +1649,7 @@ fn folds_string_concat_with_constants() {
         0x0008,
         &bootstrap,
         &std::collections::HashMap::new(),
-        &std::collections::HashSet::new(),
+        &std::collections::HashMap::new(),
     );
     assert_eq!(method.statements.len(), 1);
     match &method.statements[0] {
@@ -1709,7 +1709,7 @@ fn spills_fresh_array_store_into_temp() {
         0x0008,
         &[],
         &std::collections::HashMap::new(),
-        &std::collections::HashSet::new(),
+        &std::collections::HashMap::new(),
     );
     assert!(method.statements.len() >= 2);
     match &method.statements[0] {

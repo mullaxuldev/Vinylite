@@ -58,7 +58,8 @@ pub fn lower_method_to_ast(
     access_flags: u16,
     bootstrap_methods: &[crate::classfile::BootstrapMethodInfo],
     lambda_bodies: &LambdaBodies,
-    known_fields: &std::collections::HashSet<String>,
+    // Own-class field name -> descriptor type, for condition shaping.
+    known_fields: &std::collections::HashMap<String, String>,
 ) -> MethodDecl {
     let (type_params, params, return_type) =
         crate::generics::generic_method_types_full(method_descriptor, method_signature);
@@ -242,6 +243,17 @@ pub fn lower_method_to_ast(
             numeric_locals.insert(name.clone());
         }
     }
+    // Numeric own-class fields get the same protection against boolean
+    // collapsing, keyed `fld:<name>` (field accesses carry no type in
+    // the AST, unlike locals).
+    for (fname, fty) in known_fields {
+        if matches!(
+            fty.as_str(),
+            "byte" | "short" | "int" | "long" | "char" | "float" | "double"
+        ) {
+            numeric_locals.insert(format!("fld:{fname}"));
+        }
+    }
 
     // Restructure control flow (if/else from goto patterns)
     let restructured = restructure_control_flow(
@@ -323,7 +335,7 @@ pub fn lower_method_to_ast(
         declared_vars.insert(p.clone());
     }
     declared_vars.insert("this".to_string());
-    declared_vars.extend(known_fields.iter().cloned());
+    declared_vars.extend(known_fields.keys().cloned());
     convert_assigns_to_var_decls_recursive(&mut statements, &mut declared_vars);
 
     // Attribute inferred types (descriptor/LVT/StackMap) and boolean usage.
@@ -331,7 +343,7 @@ pub fn lower_method_to_ast(
 
     // Fix slot-reuse artifacts: hoist declarations used outside their scope,
     // then split names reused for incompatible types.
-    let mut reserved: std::collections::HashSet<String> = known_fields.clone();
+    let mut reserved: std::collections::HashSet<String> = known_fields.keys().cloned().collect();
     reserved.extend(param_names.iter().cloned());
     reserved.insert("this".to_string());
     // LVT-declared types per name (unambiguous only): fallback when a
