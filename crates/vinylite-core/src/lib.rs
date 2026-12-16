@@ -557,6 +557,21 @@ pub fn build_class_decl_with_classpath(
         let descriptor = get_utf8_from_pool(&class.constant_pool, f.descriptor_index)
             .unwrap_or_else(|| "Ljava/lang/Object;".to_string());
         let field_type = generics::generic_field_type(&descriptor, f.signature.as_deref());
+        // A synthetic `this$N` back-reference is typed by its descriptor,
+        // which is erased (raw outer class). When the enclosing type chain
+        // carries type arguments, the outer type IS the field's type, so
+        // inherit them: `TypeAdapter.this$0` must stay `TypeAdapter<T>` or
+        // every `this$0.read(...)` returns `Object` and cannot convert to T.
+        let field_type = if name.starts_with("this$")
+            && !field_type.contains('<')
+            && let Some(super_ty) = super_name.as_ref()
+            && let Some((base, _)) = super_ty.split_once('<')
+            && base == field_type
+        {
+            super_ty.clone()
+        } else {
+            field_type
+        };
         let initial_value = static_inits.get(&name).cloned();
         fields.push(ast::FieldDecl {
             name,
