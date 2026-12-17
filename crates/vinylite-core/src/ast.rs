@@ -981,6 +981,31 @@ fn keeps_anonymous_and_led_dollar_segments_atomic() {
 }
 
 #[test]
+fn parenthesizes_cast_operands_below_unary_precedence() {
+    // `(byte) (a & b)` must keep the parentheses: without them the `&`
+    // would bind to the cast result.
+    let expr = Expression::Cast {
+        target_type: "byte".to_string(),
+        expr: Box::new(Expression::Binary {
+            left: Box::new(Expression::Local("a".to_string())),
+            op: BinaryOp::And,
+            right: Box::new(Expression::Local("b".to_string())),
+        }),
+    };
+    assert_eq!(render_expression_pub(&expr), "(byte) (a & b)");
+    // Atomic operands need no extra parens.
+    let expr = Expression::Cast {
+        target_type: "short".to_string(),
+        expr: Box::new(Expression::Invoke {
+            ret: None,
+            target: "read".to_string(),
+            args: vec![],
+        }),
+    };
+    assert_eq!(render_expression_pub(&expr), "(short) read()");
+}
+
+#[test]
 fn invoke_targets_normalize_expressions_only() {
     let expr = Expression::Invoke {
         ret: None,
@@ -1269,7 +1294,30 @@ fn render_expression_at(expr: &Expression, indent: usize) -> String {
             format!("{}[{}]", re(array), re(index))
         }
         Expression::Cast { target_type, expr } => {
-            format!("({}) {}", normalize_type_name(target_type), re(expr))
+            // Parenthesize the operand unless it is an atomic term: `(byte)
+            // a & b` binds the `&` to the cast result, which changes the
+            // meaning and breaks narrowing-conversion checks.
+            let inner = match expr.as_ref() {
+                Expression::Cast { .. }
+                | Expression::New { .. }
+                | Expression::Local(_)
+                | Expression::This
+                | Expression::Super
+                | Expression::ConstInt(_)
+                | Expression::ConstLong(_)
+                | Expression::ConstFloat(_)
+                | Expression::ConstDouble(_)
+                | Expression::ConstString(_)
+                | Expression::ConstNull
+                | Expression::Invoke { .. }
+                | Expression::FieldAccess { .. }
+                | Expression::ArrayAccess { .. }
+                | Expression::InstanceOf { .. }
+                | Expression::MethodRef(_, _)
+                | Expression::Unknown(_) => re(expr),
+                _ => format!("({})", re(expr)),
+            };
+            format!("({}) {}", normalize_type_name(target_type), inner)
         }
         Expression::InstanceOf { expr, target_type } => {
             format!(
