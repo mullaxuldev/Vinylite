@@ -355,17 +355,18 @@ pub(crate) fn render_expr_at(expr: &Expression, indent: usize) -> String {
 }
 
 /// Coerce literal arguments to the parameter types javac encoded them
-/// from: `0`/`1` to `false`/`true` for boolean params, int constants to
-/// `(char) N` for char params (source char literals compile to bipush).
+/// from: `0`/`1` to `false`/`true` for boolean params, and int literals
+/// to the parameter's narrower primitive type (source char/byte/short
+/// literals all compile to bipush/iconst).
 pub(crate) fn coerce_literal_args(args: &mut [Expression], param_types: &[String]) {
     for (arg, ty) in args.iter_mut().zip(param_types.iter()) {
         match ty.as_str() {
             "boolean" => coerce_bool_literal_in_place(arg),
-            "char" => {
+            "char" | "byte" | "short" | "long" | "float" | "double" => {
                 if let Expression::ConstInt(v) = arg {
                     let v = *v;
                     *arg = Expression::Cast {
-                        target_type: "char".to_string(),
+                        target_type: ty.clone(),
                         expr: Box::new(Expression::ConstInt(v)),
                     };
                 }
