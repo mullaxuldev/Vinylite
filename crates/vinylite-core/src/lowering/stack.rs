@@ -629,17 +629,22 @@ impl<'a> StackMachine<'a> {
                 // Reuse the established name for this slot (LVT / parameter names).
                 // Emitting a fresh `var_N` here would split one slot into two
                 // variables and orphan the LVT name — a classic CFR-level bug.
-                let name = match self.locals.get(*index as usize) {
+                let slot_name = match self.locals.get(*index as usize) {
                     Some(Expression::Local(existing)) => existing.clone(),
                     _ => format!("var_{index}"),
                 };
+                // A store whose slot name matches a final own-class field is
+                // javac's local alias for it (`x = this.x`); renaming is the
+                // convert_assigns pass' job (it has the field set), so the
+                // machine just records the alias with the plain slot name.
+                let _ = &slot_name;
                 // Don't emit store if the value is empty stack noise
                 if !matches!(&val, Expression::Unknown(text) if text.contains("empty_stack")) {
                     if (*index as usize) < self.locals.len() {
-                        self.locals[*index as usize] = Expression::Local(name.clone());
+                        self.locals[*index as usize] = Expression::Local(slot_name.clone());
                     }
                     self.emit(Statement::Assign {
-                        target: name,
+                        target: slot_name,
                         value: val,
                     });
                 }

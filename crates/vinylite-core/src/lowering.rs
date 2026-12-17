@@ -59,6 +59,8 @@ pub fn lower_method_to_ast(
     bootstrap_methods: &[crate::classfile::BootstrapMethodInfo],
     lambda_bodies: &LambdaBodies,
     // Own-class field name -> descriptor type, for condition shaping.
+    // final fields are marked with a leading `!` in their mapped type so
+    // the var-decl pass can spot local aliases (`buffer = this.buffer`).
     known_fields: &std::collections::HashMap<String, String>,
 ) -> MethodDecl {
     let (type_params, params, return_type) =
@@ -248,7 +250,7 @@ pub fn lower_method_to_ast(
     // the AST, unlike locals).
     for (fname, fty) in known_fields {
         if matches!(
-            fty.as_str(),
+            fty.trim_start_matches('!'),
             "byte" | "short" | "int" | "long" | "char" | "float" | "double"
         ) {
             numeric_locals.insert(format!("fld:{fname}"));
@@ -330,12 +332,14 @@ pub fn lower_method_to_ast(
     reconstruct_ternaries_recursive(&mut statements);
 
     // Track local variable declarations
-    let mut declared_vars = std::collections::HashSet::new();
+    let mut declared_vars: crate::lowering::naming::VarScope = std::collections::HashMap::new();
     for p in &param_names {
-        declared_vars.insert(p.clone());
+        declared_vars.insert(p.clone(), String::new());
     }
-    declared_vars.insert("this".to_string());
-    declared_vars.extend(known_fields.keys().cloned());
+    declared_vars.insert("this".to_string(), String::new());
+    for (name, ty) in known_fields {
+        declared_vars.insert(name.clone(), ty.clone());
+    }
     convert_assigns_to_var_decls_recursive(&mut statements, &mut declared_vars);
 
     // Attribute inferred types (descriptor/LVT/StackMap) and boolean usage.

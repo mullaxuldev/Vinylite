@@ -1191,6 +1191,40 @@ fn renames_catch_var_that_collides_with_a_local() {
 }
 
 #[test]
+fn declares_final_field_aliases_instead_of_reassigning() {
+    // javac compiles `char[] buffer = this.buffer` to a plain store into a
+    // slot named like the field; rendering a bare assignment reads as an
+    // illegal final-field reassignment, so the alias needs its own name.
+    use crate::lowering::naming::VarScope;
+    let mut stmts = vec![
+        Statement::Assign {
+            target: "buffer".to_string(),
+            value: Expression::Local("this.buffer".to_string()),
+        },
+        Statement::Expression(Expression::Local("buffer".to_string())),
+    ];
+    let mut scope: VarScope = std::collections::HashMap::new();
+    scope.insert("buffer".to_string(), "!char[]".to_string());
+    convert_assigns_to_var_decls_recursive(&mut stmts, &mut scope);
+    match &stmts[0] {
+        Statement::VarDecl { target, value, .. } => {
+            assert_eq!(target, "buffer_2");
+            assert!(value.is_some());
+        }
+        other => panic!("expected VarDecl, got {other:?}"),
+    }
+    // The later read must reference the renamed local.
+    let text = crate::ast::render_expression_pub(&Expression::Local("buffer_2".into()));
+    assert_eq!(text, "buffer_2");
+    match &stmts[1] {
+        Statement::Expression(expr) => {
+            assert_eq!(crate::ast::render_expression_pub(expr), "buffer_2");
+        }
+        other => panic!("expected Expression, got {other:?}"),
+    }
+}
+
+#[test]
 fn hoists_catch_var_that_escapes_its_handler() {
     // Restructuring leaves `throw e;` after the try/catch; in Java `e` is
     // out of scope there. The pass must hoist a declaration before the

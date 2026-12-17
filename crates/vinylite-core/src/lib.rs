@@ -307,6 +307,17 @@ pub fn build_class_decl_with_classpath(
                 let ty = get_utf8_from_pool(&class.constant_pool, f.descriptor_index)
                     .map(|d| crate::descriptor::parse_field_descriptor(&d))
                     .unwrap_or_default();
+                // `final` instance fields keep their type with a `!` marker so the
+                // var-decl pass can tell a local alias (`x = this.x`) from a
+                // real reassignment. Static finals are excluded: their
+                // <clinit> initializers must stay `Assign` statements, or
+                // field initializers vanish from the rendered source.
+                let is_static = f.access_flags & 0x0008 != 0;
+                let ty = if f.access_flags & 0x0010 != 0 && !is_static {
+                    format!("!{ty}")
+                } else {
+                    ty
+                };
                 (name, ty)
             })
         })

@@ -458,9 +458,14 @@ pub(crate) fn rename_var_in_expr(expr: &mut Expression, old_name: &str, new_name
     }
 }
 
+/// Local declarations keyed by name with their type. A leading `!` in the
+/// type marks an own-class `final` field, whose name must not be reused as
+/// a local (`x = this.x` needs its own declaration).
+pub type VarScope = std::collections::HashMap<String, String>;
+
 pub(crate) fn convert_assigns_to_var_decls_recursive(
     stmts: &mut [Statement],
-    declared_vars: &mut std::collections::HashSet<String>,
+    declared_vars: &mut VarScope,
 ) {
     let mut i = 0;
     while i < stmts.len() {
@@ -469,15 +474,30 @@ pub(crate) fn convert_assigns_to_var_decls_recursive(
             ref value,
         } = stmts[i]
         {
+            let final_alias = declared_vars
+                .get(target)
+                .is_some_and(|ty| ty.starts_with('!'));
             if !target.contains('.')
                 && !target.contains('[')
                 && !target.starts_with('$')
                 && target != "this"
-                && !declared_vars.contains(target)
+                && !declared_vars.contains_key(target)
+                || final_alias
             {
-                let name_to_use = if target.starts_with("var_") {
+                let name_to_use = if final_alias {
+                    // Alias of a final field: give it a private name so the
+                    // source has both `this.<field>` and a local copy.
+                    let mut n = 2usize;
+                    loop {
+                        let cand = format!("{target}_{n}");
+                        if !declared_vars.contains_key(&cand) {
+                            break cand;
+                        }
+                        n += 1;
+                    }
+                } else if target.starts_with("var_") {
                     if let Some(better) = infer_name_for_var(target, value) {
-                        if !declared_vars.contains(&better) {
+                        if !declared_vars.contains_key(&better) {
                             better
                         } else {
                             target.clone()
@@ -491,7 +511,7 @@ pub(crate) fn convert_assigns_to_var_decls_recursive(
 
                 let old_target = target.clone();
                 let val_clone = value.clone();
-                declared_vars.insert(name_to_use.clone());
+                declared_vars.insert(name_to_use.clone(), String::new());
                 let var_type = infer_expr_type(&val_clone);
                 stmts[i] = Statement::VarDecl {
                     target: name_to_use.clone(),
@@ -505,14 +525,16 @@ pub(crate) fn convert_assigns_to_var_decls_recursive(
         } else {
             let stmt = &mut stmts[i];
             match stmt {
-                Statement::VarDecl { target, .. } => {
-                    declared_vars.insert(target.clone());
+                Statement::VarDecl {
+                    target, var_type, ..
+                } => {
+                    declared_vars.insert(target.clone(), var_type.clone().unwrap_or_default());
                 }
                 Statement::Expression(expr) => {
                     convert_assigns_in_expr(expr, declared_vars);
                 }
                 Statement::ForEach { var_name, body, .. } => {
-                    declared_vars.insert(var_name.clone());
+                    declared_vars.insert(var_name.clone(), var_type_dummy(declared_vars, var_name));
                     convert_assigns_to_var_decls_recursive(body, declared_vars);
                 }
                 Statement::If {
@@ -551,7 +573,7 @@ pub(crate) fn convert_assigns_to_var_decls_recursive(
                     ..
                 } => {
                     convert_assigns_to_var_decls_recursive(try_body, declared_vars);
-                    declared_vars.insert(catch_var.clone());
+                    declared_vars.insert(catch_var.clone(), String::new());
                     convert_assigns_to_var_decls_recursive(catch_body, declared_vars);
                 }
                 _ => {}
@@ -561,17 +583,18 @@ pub(crate) fn convert_assigns_to_var_decls_recursive(
     }
 }
 
-pub(crate) fn convert_assigns_in_expr(
-    expr: &mut Expression,
-    declared_vars: &std::collections::HashSet<String>,
-) {
+fn var_type_dummy(scope: &VarScope, name: &str) -> String {
+    scope.get(name).cloned().unwrap_or_default()
+}
+
+pub(crate) fn convert_assigns_in_expr(expr: &mut Expression, declared_vars: &VarScope) {
     match expr {
         Expression::Lambda { body, params } => {
             let mut child_vars = declared_vars.clone();
             for (_, name) in params {
-                child_vars.insert(name.clone());
+                child_vars.insert(name.clone(), String::new());
             }
-            child_vars.insert("this".to_string());
+            child_vars.insert("this".to_string(), String::new());
             convert_assigns_to_var_decls_recursive(body, &mut child_vars);
         }
         Expression::Binary { left, right, .. } => {
