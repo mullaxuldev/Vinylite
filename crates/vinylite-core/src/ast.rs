@@ -290,13 +290,25 @@ impl ClassDecl {
                 header.push_str(" extends ");
                 header.push_str(&short_type(super_name));
             }
-            if !self.interfaces.is_empty() {
+            // Annotation types implicitly extend
+            // java.lang.annotation.Annotation; javac rejects it spelled out
+            // ("'extends' not allowed for @interfaces").
+            let listed: Vec<String> = self
+                .interfaces
+                .iter()
+                .filter(|i| {
+                    !self.is_annotation
+                        || i.split('<').next().unwrap_or(i) != "java.lang.annotation.Annotation"
+                })
+                .map(|i| i.to_string())
+                .collect();
+            if !listed.is_empty() {
                 header.push_str(if self.is_interface {
                     " extends "
                 } else {
                     " implements "
                 });
-                header.push_str(&self.interfaces.join(", "));
+                header.push_str(&listed.join(", "));
             }
             header.push_str(" {\n");
             body.push_str(&header);
