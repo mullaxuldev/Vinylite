@@ -158,8 +158,8 @@ Measured where recovery-first matters, not just on clean libraries:
   `@Override` 205 vs 284 (the rest needs JDK supertypes on the
   classpath).
 - **Recompilability** (whole-output `javac`, errors; same harness for
-  both tools, see `bench/README.md`): gson **263** vs CFR's 16;
-  commons-lang3 **782** vs CFR's 198; commons-io **675** vs CFR's
+  both tools, see `bench/README.md`): gson **230** vs CFR's 16;
+  commons-lang3 **764** vs CFR's 198; commons-io **666** vs CFR's
   110. CFR is ahead across the board today. Vinylite's remaining
   errors are dominated by slot-reuse local typing (one bytecode slot
   rendered with a single name/type across incompatible uses),
