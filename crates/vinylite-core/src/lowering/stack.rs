@@ -912,10 +912,19 @@ impl<'a> StackMachine<'a> {
 
                             match &receiver {
                                 Expression::This => {
-                                    // Real super() call from inside constructor
+                                    // A `<init>` on this very class is the
+                                    // delegated constructor call (`this(...)`),
+                                    // not `super(...)`: same bytecode shape, but
+                                    // rendering it as super() makes javac look
+                                    // for an Object constructor.
+                                    let target = if class == self.this_class {
+                                        "this".to_string()
+                                    } else {
+                                        "super".to_string()
+                                    };
                                     self.emit(Statement::Expression(Expression::Invoke {
                                         ret: None,
-                                        target: "super".to_string(),
+                                        target,
                                         args,
                                     }));
                                 }
